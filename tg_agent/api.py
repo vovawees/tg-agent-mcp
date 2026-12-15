@@ -31,7 +31,7 @@ from . import doctor as doctor_mod
 
 log = logging.getLogger("tg-agent.api")
 
-API_VERSION = "0.3.3"
+API_VERSION = "0.3.4"
 
 WRITE_PATHS = {
     "/send",

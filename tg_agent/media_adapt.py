@@ -26,13 +26,17 @@ from pathlib import Path
 from . import config
 
 PROFILES = ("text", "image", "video")
-DEFAULT_PROFILE = "image"  # auto: фото отдаём картинкой, видео — кадрами
+# auto = text (БЕЗОПАСНЫЙ дефолт): картинка в tool-result отравляет сессию у
+# провайдеров без vision в tool-сообщениях (NVIDIA/qwen: шаг падает в aborted,
+# и каждый следующий запрос тащит тот же image-блок — сессия мертва навсегда).
+# Фото картинкой отдаём только при явном vision=image/video или env TG_AGENT_VISION=image|video.
+DEFAULT_PROFILE = "text"
 # Бюджеты image-блоков: провайдеры вешают на мегабайтах base64 в tool-result.
-# Цель — файл ≤700KB (кадры видео ≤350KB), жёсткий потолок 4MB при любом env.
+# Цель — файл ≤400KB и ≤1024px (кадры видео ≤250KB), жёсткий потолок 4MB при любом env.
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
-DEFAULT_IMAGE_TARGET_BYTES = 700_000
-FRAME_TARGET_BYTES = 350_000
-MAX_IMAGE_DIM = 1280
+DEFAULT_IMAGE_TARGET_BYTES = 400_000
+FRAME_TARGET_BYTES = 250_000
+MAX_IMAGE_DIM = 1024
 TEXT_DOC_MAX = 200_000
 
 

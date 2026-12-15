@@ -53,3 +53,5 @@ v0.3.1 (2026-12-15, анализ сессии qwen4 «проверка теле�
 - v0.3.2: фикс archived vs pinned (ignore_pinned=True в archived_peer_ids; Telethon притаскивал закреплённые в первый чанк папки 1 — сессия агента получала ложные 403 на pinned-чатах).
 
 - v0.3.3: image-бюджеты против зависаний провайдеров (фото ≤700KB/1280px лесенкой качества, кадры ≤350KB, hard cap 4MB; env TG_IMAGE_MAX_BYTES/DIM, параметр max_image_mb), OCR по уменьшенной копии + таймаут 30с (был 120с на кадр), whisper-модель не качается молча (TG_WHISPER_ALLOW_DOWNLOAD), прогресс adapt в stderr.
+
+- v0.3.4: auto-профиль = text (безопасный дефолт): image в tool-result отравлял сессии у провайдеров без vision-support (qwen/NVIDIA: tool ок, следующий шаг aborted, сессия мертва навсегда). Картинка только при явном vision=image|video/env. Бюджеты 400KB/1024px, кадры 250KB.

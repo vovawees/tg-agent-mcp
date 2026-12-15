@@ -16,7 +16,7 @@ Vision-профиль агента (text|image|video) задаётся:
   1) параметром vision у tg_view_media / tg_transcribe,
   2) env TG_AGENT_VISION в конфиге MCP-сервера,
   3) полем "vision" в ~/.config/tg-agent/config.json,
-  4) по умолчанию auto=image (фото — картинкой, видео — кадрами).
+  4) по умолчанию auto=text (безопасно для провайдеров без vision в tool-result; картинка — только явный vision=image|video или env).
 """
 
 import argparse
@@ -242,7 +242,7 @@ def vision_prop():
         "description": "Vision-профиль вызывающего агента. text — только текст "
         "(OCR/транскрипт/кадры текстом), image — видит фото, но не видео "
         "(видео отдаётся кадрами), video — видит фото и видео. "
-        "Если не задан — берётся env TG_AGENT_VISION / config, иначе auto=image.",
+        "Если не задан — берётся env TG_AGENT_VISION / config, иначе auto=text (безопасно: без картинок).",
     }
 
 
@@ -397,21 +397,25 @@ def t_recents(client, args):
 
 def t_message_info(client, args):
     return text_result(
-        client.get("/message", {"peer": args["peer"], "id": args["msg_id"]})
+        client.get("/message", {"peer": args["peer"], "id": args["msg_id"],
+                                "include_archived": 1 if args.get("include_archived") else 0})
     )
 
 
-def _download(client, peer, msg_id, timeout=300):
-    return client.get("/download", {"peer": peer, "id": msg_id}, timeout=timeout)
+def _download(client, peer, msg_id, timeout=300, include_archived=False):
+    return client.get("/download", {"peer": peer, "id": msg_id,
+                                    "include_archived": 1 if include_archived else 0},
+                      timeout=timeout)
 
 
 def t_download_media(client, args):
-    return text_result(_download(client, args["peer"], args["msg_id"]))
+    return text_result(_download(client, args["peer"], args["msg_id"],
+                                 include_archived=bool(args.get("include_archived"))))
 
 
 def t_view_media(client, args):
     peer, msg_id = args["peer"], args["msg_id"]
-    msg = client.get("/message", {"peer": peer, "id": msg_id})
+    msg = client.get("/message", {"peer": peer, "id": msg_id, "include_archived": 1 if args.get("include_archived") else 0})
     meta = msg.get("media_meta") or {}
     kind = meta.get("kind") or msg.get("media")
     profile, source = media_adapt.resolve_profile(args.get("vision"), read_cfg())
@@ -425,7 +429,7 @@ def t_view_media(client, args):
                 }
             ]
         }
-    dl = _download(client, peer, msg_id, timeout=600)
+    dl = _download(client, peer, msg_id, timeout=600, include_archived=bool(args.get("include_archived")))
     path = dl.get("path")
     if not path:
         raise ToolError(f"download failed: {dl}")
@@ -465,7 +469,7 @@ def t_view_media(client, args):
 
 def t_transcribe(client, args):
     peer, msg_id = args["peer"], args["msg_id"]
-    msg = client.get("/message", {"peer": peer, "id": msg_id})
+    msg = client.get("/message", {"peer": peer, "id": msg_id, "include_archived": 1 if args.get("include_archived") else 0})
     meta = msg.get("media_meta") or {}
     kind = meta.get("kind") or msg.get("media") or ""
     if kind not in ("voice", "audio", "video", "gif", "video_note"):
@@ -473,7 +477,7 @@ def t_transcribe(client, args):
             f"tg_transcribe: сообщение {msg_id} — media={kind!r}, транскрибировать нечего. "
             "Для фото используй tg_view_media (vision=text даст OCR)."
         )
-    dl = _download(client, peer, msg_id, timeout=600)
+    dl = _download(client, peer, msg_id, timeout=600, include_archived=bool(args.get("include_archived")))
     model = args.get("model") or os.environ.get("TG_WHISPER_MODEL", "base")
     try:
         result = media_adapt.transcribe(
@@ -1821,6 +1825,8 @@ for _t in TOOLS:
         )
     if _t["name"] in ("tg_send_text", "tg_send_file"):
         _extra.update(_SCHEDULE_PROPS)
+    if _t["name"] in ("tg_view_media", "tg_download_media", "tg_transcribe", "tg_message_info"):
+        _extra["include_archived"] = arch_prop()
     if _t["name"] == "tg_view_media":
         _extra["max_image_mb"] = {
             "type": "number",
@@ -1954,7 +1960,7 @@ def instructions_text() -> str:
         "Последовательности действий с ботами делай ОДНИМ tg_script с top-level await и driver "
         "(send_and_wait/click_and_wait/wait_reply, паузы уже внутри), а не десятками отдельных "
         "вызовов и shell-поллингом sleep/cat. Контекст о людях/ботах/чатах сохраняй заметками tg_note_add. "
-        "Image-блоки отдаются в бюджете (≤0.7MB фото, ≤0.35MB кадр; TG_IMAGE_MAX_BYTES/max_image_mb); "
+        "Image-блоки отдаются в бюджете (≤0.4MB фото, ≤0.25MB кадр; TG_IMAGE_MAX_BYTES/max_image_mb); auto-профиль = text без картинок. "
         "если хост завис на картинке — повтори вызов с vision=text."
         + (
             " ВНИМАНИЕ: этот сервер в read-only/урезанном профиле "

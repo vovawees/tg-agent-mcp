@@ -223,9 +223,9 @@ class TestProfiles(unittest.TestCase):
             os.environ.pop("TG_AGENT_VISION", None)
             self.assertEqual(
                 media_adapt.resolve_profile(None, {"vision": "auto"}),
-                ("image", "config.json:vision (auto)"),
+                ("text", "config.json:vision (auto)"),
             )
-            self.assertEqual(media_adapt.resolve_profile()[0], "image")
+            self.assertEqual(media_adapt.resolve_profile()[0], "text")  # auto = безопасный text
         with self.assertRaises(media_adapt.MediaAdaptError):
             media_adapt.resolve_profile("hologram", {})
 
@@ -948,10 +948,10 @@ class TestImageBudgets(unittest.TestCase):
         imgs = [b for b in content if b["type"] == "image"]
         self.assertEqual(len(imgs), 1)
         raw = base64.b64decode(imgs[0]["data"])
-        self.assertLessEqual(len(raw), 750_000, f"image block too big: {len(raw)}")
+        self.assertLessEqual(len(raw), 450_000, f"image block too big: {len(raw)}")
         jpg = [a for a in artifacts if a.endswith(".jpg")][0]
         probe = media_adapt.probe_media(jpg)
-        self.assertLessEqual(probe["width"], 1280)
+        self.assertLessEqual(probe["width"], 1024)
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "no ffmpeg")
     def test_video_frames_fit_frame_budget(self):
@@ -965,7 +965,7 @@ class TestImageBudgets(unittest.TestCase):
         self.assertGreaterEqual(len(imgs), 3)
         for b in imgs:
             # 350KB файл -> ~467k base64 символов
-            self.assertLessEqual(len(b["data"]), 520_000)
+            self.assertLessEqual(len(b["data"]), 400_000)
 
     def test_transcribe_refuses_silent_model_download(self):
         wav = Path(self.tmp.name) / "a.wav"
