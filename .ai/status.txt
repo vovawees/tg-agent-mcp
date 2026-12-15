@@ -1,0 +1,29 @@
+tg-agent v0.2.0 (2026-12-15)
+============================
+
+Архитектура:
+- tg_agent/daemon.py — tgd: Telethon-сессия (владелец), HTTP API 127.0.0.1:8787 (Bearer из config.json), triggers, SQLite-лог. systemd --user tg-agent.service, Restart=always.
+- tg_agent/api.py — HTTP API + media_meta в msg_brief. Эндпоинты: health/capabilities/me/resolve/message/dialogs/history/search/send/send_file/send_sticker/send_gif/send_poll/react/forward/edit/delete/pin/read/typing/download/contacts/participants/log|recent|search/triggers/script/recent_stickers|gifs|emoji.
+- tg_agent/mcp_server.py — MCP stdio (JSON-RPC, stdlib only, без зависимостей). 30 tg_* инструментов, resources tg://capabilities|me|aliases|dialogs, prompts check_inbox/summarize_chat/draft_reply. Ходит в демон по HTTP, Telethon сам не держит. stdout=протокол, логи в stderr. Флаги: --check, --list-tools.
+- tg_agent/media_adapt.py — адаптация медиа под vision-профиль text|image|video. ffmpeg (кадры/аудио/превью), tesseract OCR, pdftotext, транскрипция faster_whisper|whisper CLI (requirements-whisper.txt отдельно). Кэш адаптированного: ~/.local/share/tg-agent/media/adapted/<hash>/.
+- bin/tg-mcp — лаунчер MCP (PYTHONPATH+venv). bin/tg — sh-враппер -> bin/tg.py. bin/tgd — демон.
+- MCP зарегистрирован в ~/.config/opencode/opencode.json: mcp.servers.tg-agent {type:local, command:[~/tg-agent/bin/tg-mcp], protocol:legacy, codemode:false, environment TG_AGENT_VISION=auto}.
+
+Vision-профили (приоритет: per-call vision > env TG_AGENT_VISION > config.json "vision" > auto=image):
+- text: фото=OCR+meta (БЕЗ картинок), видео=кадры+OCR+транскрипт, голос=транскрипт.
+- image: фото=image-блок, видео=кадры image-блоками+транскрипт.
+- video: фото=image-блок, видео=постер+путь к файлу+транскрипт (video-контента в MCP нет).
+
+Состояние/пути:
+- конфиг+сессия+алиасы+триггеры: ~/.config/tg-agent/ (0700/0600; демон сам ставит 600 на tg.session)
+- данные: ~/.local/share/tg-agent/{messages.db, media/, logs/, tgd.lock}
+- тесты: .venv/bin/python -m unittest discover -s tests -v (17 шт, без живого Telegram)
+- живой smoke: /tmp/opencode/smoke_tg_mcp.py (Saved Messages, с уборкой)
+
+Второй мост (не в этом репо, см. telegram-plugins.txt): плагин tg-opencode (Bot API, TypeScript) — 2026-12-15 ему добавлен приём входящих медиа: скачивание через getFile в ~/.local/share/opencode/tg-inbox/ + путь в промпт сессии.
+
+Нюансы:
+- Архивные чаты скрыты везде без include_archived=1 (кэш 120с в демоне).
+- tg_send_poll собран из TL (Poll/PollAnswer/InputMediaPoll/SendMediaRequest) — в Telethon нет send_poll хелпера.
+- Диск ограничен: тяжёлые зависимости (faster-whisper+модель) НЕ установлены, транскрипция честно недоступна до pip install -r requirements-whisper.txt.
+- OCR сейчас только eng (нет tesseract-data-rus).

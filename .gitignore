@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+*.session
+*.session-journal
+.env
+.env.*
+config.json
+messages.db
+media/
+*.log
+!.env.example

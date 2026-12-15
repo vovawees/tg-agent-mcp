@@ -1,0 +1,3 @@
+#!/bin/bash
+export PYTHONPATH="$(dirname "$0")/..${PYTHONPATH:+:$PYTHONPATH}"
+exec "$(dirname "$0")/../.venv/bin/python" -m tg_agent.mcp_server "$@"

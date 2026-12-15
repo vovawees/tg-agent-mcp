@@ -1,0 +1,13 @@
+[Unit]
+Description=tg-agent — personal Telegram control daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/tg-agent/bin/tgd
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

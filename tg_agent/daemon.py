@@ -1,0 +1,245 @@
+"""tgd — демон: держит MTProto-сессию, слушает события, отдаёт HTTP API на 127.0.0.1."""
+
+import argparse
+import asyncio
+import fcntl
+import logging
+import logging.handlers
+import signal
+import sys
+import time
+from pathlib import Path
+
+from aiohttp import web
+from telethon import TelegramClient, events, utils as tl_utils
+
+from . import api, config
+from .config import load_config
+from .db import MessageDB
+from .triggers import TriggerEngine, TriggerContext
+
+log = logging.getLogger("tg-agent")
+
+
+def setup_logging():
+    config.ensure_dirs()
+    fmt = logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s")
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    fh = logging.handlers.RotatingFileHandler(
+        config.LOG_DIR / "tgd.log", maxBytes=5_000_000, backupCount=3, encoding="utf-8"
+    )
+    fh.setFormatter(fmt)
+    sh = logging.StreamHandler()
+    sh.setFormatter(fmt)
+    root.addHandler(fh)
+    root.addHandler(sh)
+
+
+class Daemon:
+    def __init__(self, cfg: dict):
+        self.config = cfg
+        if config.SESSION_PATH.exists():
+            try:
+                config.SESSION_PATH.chmod(0o600)
+            except OSError:
+                pass
+        self.client = TelegramClient(
+            str(config.SESSION_PATH), cfg["api_id"], cfg["api_hash"]
+        )
+        if config.SESSION_PATH.exists():
+            try:
+                config.SESSION_PATH.chmod(0o600)
+            except OSError:
+                pass
+        self.db = MessageDB(config.DB_PATH)
+        self.triggers = TriggerEngine(self)
+        self._peer_cache: dict[int, set[str]] = {}
+        self._archived: set[int] | None = None
+        self._archived_at = 0.0
+
+    async def peer_keys(self, peer_id):
+        """Множество строк-ключей для матчинга фильтров: id и username (lower)."""
+        if peer_id is None:
+            return {""}
+        peer_id = int(peer_id)
+        if peer_id in self._peer_cache:
+            return self._peer_cache[peer_id]
+        keys = {str(peer_id), str(abs(peer_id))}
+        try:
+            ent = await self.client.get_entity(peer_id)
+            uname = getattr(ent, "username", None)
+            if uname:
+                keys.add(uname.lower())
+            title = getattr(ent, "title", None)
+            if title:
+                keys.add(title.lower())
+        except Exception:
+            pass
+        self._peer_cache[peer_id] = keys
+        return keys
+
+    async def archived_peer_ids(self) -> set[int]:
+        """ID архивных чатов (marked ids), кэш 120 сек."""
+        if self._archived is not None and time.time() - self._archived_at < 120:
+            return self._archived
+        ids: set[int] = set()
+        try:
+            async for d in self.client.iter_dialogs(archived=True, limit=None):
+                try:
+                    ids.add(tl_utils.get_peer_id(d.entity))
+                except Exception:
+                    try:
+                        ids.add(d.id)
+                    except Exception:
+                        pass
+        except Exception:
+            log.exception("failed to fetch archived dialogs")
+        self._archived = ids
+        self._archived_at = time.time()
+        log.info("archived peers: %d", len(ids))
+        return ids
+
+    async def recent_stickers(self):
+        from telethon.tl.functions.messages import GetRecentStickersRequest
+
+        res = await self.client(GetRecentStickersRequest(attached=False, hash=0))
+        return getattr(res, "stickers", []) or []
+
+    def script_namespace(self):
+        """Пространство имён для /script и trigger-контекста без живого события."""
+        import re as _re
+        from pathlib import Path as _P
+
+        class _NoEvent:
+            chat_id = None
+            sender_id = None
+            id = None
+            raw_text = ""
+            message = None
+
+        ctx = TriggerContext(self, _NoEvent())
+
+        async def wait_for(chat, from_user=None, pattern=None, timeout=300):
+            return await ctx.wait_for(
+                chat, from_user=from_user, pattern=pattern, timeout=timeout
+            )
+
+        async def send(peer, text, **kw):
+            return await self.client.send_message(peer, text, **kw)
+
+        async def send_file(peer, path, **kw):
+            return await self.client.send_file(peer, path, **kw)
+
+        return {
+            "client": self.client,
+            "db": self.db,
+            "triggers": self.triggers,
+            "asyncio": asyncio,
+            "re": _re,
+            "Path": _P,
+            "send": send,
+            "send_file": send_file,
+            "wait_for": wait_for,
+            "run_opencode": ctx.run_opencode,
+            "download": ctx.download,
+            "recent_stickers": self.recent_stickers,
+            "print": print,
+        }
+
+    async def _on_new_message(self, event):
+        if event.chat_id in await self.archived_peer_ids():
+            return  # архивные чаты не логируем и не триггерим
+        log.info(
+            "event: out=%s chat=%s sender=%s text=%r",
+            getattr(event.message, "out", None),
+            event.chat_id,
+            event.sender_id,
+            (event.raw_text or "")[:80],
+        )
+        try:
+            sender = await event.get_sender()
+            sender_name = tl_utils.get_display_name(sender) if sender else None
+            chat = await event.get_chat()
+            peer_name = tl_utils.get_display_name(chat) if chat else None
+            media = None
+            if event.message.media is not None:
+                media = type(event.message.media).__name__
+            self.db.insert(
+                peer_id=event.chat_id,
+                msg_id=event.id,
+                peer_name=peer_name,
+                sender_id=event.sender_id,
+                sender_name=sender_name,
+                text=event.raw_text,
+                media_type=media,
+                date=event.date,
+                out=bool(event.message.out),
+            )
+        except Exception:
+            log.exception("failed to log message")
+        try:
+            await self.triggers.handle_event(event)
+        except Exception:
+            log.exception("trigger dispatch failed")
+
+    async def run(self):
+        if not self.client.is_connected():
+            await self.client.connect()
+        if not await self.client.is_user_authorized():
+            log.error(
+                "Session not authorized. Run: python -m tg_agent.login code && python -m tg_agent.login verify <code>"
+            )
+            sys.exit(2)
+        me = await self.client.get_me()
+        log.info("authorized as %s (id=%s)", tl_utils.get_display_name(me), me.id)
+
+        self.client.add_event_handler(self._on_new_message, events.NewMessage)
+        self.triggers.load_all()
+
+        app = api.make_app(self)
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", int(self.config.get("port", 8787)))
+        await site.start()
+        log.info("API listening on http://127.0.0.1:%s", self.config.get("port", 8787))
+
+        stop = asyncio.Event()
+
+        def _stop(*_):
+            stop.set()
+
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, _stop)
+
+        await stop.wait()
+        log.info("shutting down")
+        await runner.cleanup()
+        await self.client.disconnect()
+        self.db.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="tgd")
+    parser.parse_args()
+    setup_logging()
+
+    config.ensure_dirs()
+    lock_file = open(config.LOCK_PATH, "w")
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("tgd already running (lock held)", file=sys.stderr)
+        sys.exit(1)
+
+    cfg = load_config()
+    daemon = Daemon(cfg)
+    try:
+        asyncio.run(daemon.run())
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,4 @@
+# Опционально: локальная транскрипция голосовых/аудио/видео (нужна text-профилю агентов).
+# Ставится отдельно из-за веса: .venv/bin/pip install -r requirements-whisper.txt
+# Модель (по умолчанию base, ~140 МБ) скачивается при первом tg_transcribe/tg_view_media.
+faster-whisper>=1.0

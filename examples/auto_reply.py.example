@@ -1,0 +1,43 @@
+"""Пример триггера: ИИ-автоответчик для одного чата.
+
+Скопируй в ~/.config/tg-agent/triggers/auto_reply.py и поправь:
+  - chat: id или @username собеседника (или убери фильтр для всех чатов)
+  - SYSTEM: роль и правила ассистента
+
+Будь осторожен: обработчик отвечает от твоего лица. Не давай ему доступ
+к приватным данным и не запускай без предварительного просмотра логов.
+"""
+import re
+
+from tg_agent.triggers import trigger
+
+SYSTEM = (
+    "Ты — ИИ-ассистент владельца аккаунта. Отвечай коротко и дружелюбно, "
+    "только текстом, без инструментов и сети. Не раскрывай приватные данные "
+    "владельца, не давай обещаний от его имени, если не знаешь — честно скажи."
+)
+
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+@trigger(chat="@replace_with_username", incoming=True)
+async def auto_reply(event, ctx):
+    history = ctx.recent_messages(event.chat_id, 12)
+    lines = []
+    for m in reversed(history):
+        text = (m.get("text") or "").strip()
+        if not text:
+            continue
+        who = "Собеседник" if not m.get("out") else "Я/ассистент"
+        lines.append(f"{who}: {text}")
+    convo = "\n".join(lines[-12:])
+    prompt = (
+        f"{SYSTEM}\n\nИстория:\n{convo}\n\n"
+        f"Новое сообщение: {event.raw_text}\n\nОтветь одним сообщением:"
+    )
+    out = await ctx.run_opencode(prompt, timeout=600)
+    out = ANSI.sub("", out or "").strip()
+    if not out:
+        return
+    for i in range(0, len(out), 4000):
+        await ctx.reply(out[i:i + 4000])

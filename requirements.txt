@@ -1,0 +1,4 @@
+telethon>=1.40
+aiohttp>=3.10
+click>=8.1
+cryptg>=0.4
