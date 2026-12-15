@@ -97,14 +97,15 @@ def me(ctx):
 
 @cli.command(name="dialogs", context_settings=CTX)
 @click.option("-n", "--limit", default=50)
+@click.option("-q", "--query", "q", default=None, help="Фильтр по имени/username")
 @click.option("--include-archived", is_flag=True, help="Показать и архивные чаты")
 @click.pass_context
-def dialogs_cmd(ctx, limit, include_archived):
+def dialogs_cmd(ctx, limit, q, include_archived):
     """Список чатов (архив скрыт по умолчанию)."""
     s, r = req(
         "GET",
         "/dialogs",
-        params={"limit": limit, "include_archived": int(include_archived)},
+        params={"limit": limit, "q": q, "include_archived": int(include_archived)},
     )
     if ctx.obj["json"]:
         out(r, True)
@@ -123,9 +124,12 @@ def dialogs_cmd(ctx, limit, include_archived):
 @click.option(
     "--before", type=int, default=None, help="id сообщения, до которого читать"
 )
+@click.option(
+    "--thread", "thread_id", type=int, default=None, help="Топик форум-группы"
+)
 @click.option("--include-archived", is_flag=True)
 @click.pass_context
-def read(ctx, peer, limit, before, include_archived):
+def read(ctx, peer, limit, before, thread_id, include_archived):
     """История сообщений чата."""
     s, r = req(
         "GET",
@@ -134,6 +138,7 @@ def read(ctx, peer, limit, before, include_archived):
             "peer": peer,
             "limit": limit,
             "before_id": before,
+            "thread_id": thread_id,
             "include_archived": int(include_archived),
         },
     )
@@ -144,9 +149,19 @@ def read(ctx, peer, limit, before, include_archived):
 @click.argument("query")
 @click.option("--peer", default=None)
 @click.option("-n", "--limit", default=30)
+@click.option(
+    "--media",
+    default=None,
+    help="photos|videos|voice|documents|audio|links|gifs|pinned",
+)
+@click.option("--from", "from_user", default=None, help="Только от этого отправителя")
+@click.option("--min-date", default=None, help="ISO-дата снизу")
+@click.option("--max-date", default=None, help="ISO-дата сверху")
 @click.option("--include-archived", is_flag=True)
 @click.pass_context
-def search(ctx, query, peer, limit, include_archived):
+def search(
+    ctx, query, peer, limit, media, from_user, min_date, max_date, include_archived
+):
     """Поиск сообщений по тексту."""
     s, r = req(
         "GET",
@@ -155,6 +170,10 @@ def search(ctx, query, peer, limit, include_archived):
             "q": query,
             "peer": peer,
             "limit": limit,
+            "media": media,
+            "from_user": from_user,
+            "min_date": min_date,
+            "max_date": max_date,
             "include_archived": int(include_archived),
         },
     )
@@ -169,9 +188,29 @@ def search(ctx, query, peer, limit, include_archived):
 @click.option(
     "--md", "parse_mode", flag_value="md", default=None, help="Markdown-разметка"
 )
+@click.option("--thread", "thread_id", type=int, default=None)
+@click.option(
+    "--schedule-in",
+    "schedule_in_seconds",
+    type=float,
+    default=None,
+    help="Отправить через N секунд",
+)
+@click.option("--schedule-at", default=None, help="Отправить в ISO-дату/время")
 @click.option("--include-archived", is_flag=True)
 @click.pass_context
-def send(ctx, peer, text, reply_to, silent, parse_mode, include_archived):
+def send(
+    ctx,
+    peer,
+    text,
+    reply_to,
+    silent,
+    parse_mode,
+    thread_id,
+    schedule_in_seconds,
+    schedule_at,
+    include_archived,
+):
     """Отправить текст."""
     s, r = req(
         "POST",
@@ -180,6 +219,9 @@ def send(ctx, peer, text, reply_to, silent, parse_mode, include_archived):
             "peer": peer,
             "text": " ".join(text),
             "reply_to": reply_to,
+            "thread_id": thread_id,
+            "schedule_in_seconds": schedule_in_seconds,
+            "schedule_at": schedule_at,
             "silent": silent,
             "parse_mode": parse_mode,
             "include_archived": int(include_archived),
@@ -197,6 +239,9 @@ def send(ctx, peer, text, reply_to, silent, parse_mode, include_archived):
 @click.option("--doc", "force_document", is_flag=True, help="Как документ, без сжатия")
 @click.option("--streaming", is_flag=True, help="Видео/GIF со стримингом")
 @click.option("--reply-to", type=int, default=None)
+@click.option("--thread", "thread_id", type=int, default=None)
+@click.option("--schedule-in", "schedule_in_seconds", type=float, default=None)
+@click.option("--schedule-at", default=None)
 @click.option("--silent", is_flag=True)
 @click.option("--include-archived", is_flag=True)
 @click.pass_context
@@ -210,6 +255,9 @@ def send_file(
     force_document,
     streaming,
     reply_to,
+    thread_id,
+    schedule_in_seconds,
+    schedule_at,
     silent,
     include_archived,
 ):
@@ -226,6 +274,9 @@ def send_file(
             "force_document": force_document,
             "supports_streaming": streaming or None,
             "reply_to": reply_to,
+            "thread_id": thread_id,
+            "schedule_in_seconds": schedule_in_seconds,
+            "schedule_at": schedule_at,
             "silent": silent,
             "include_archived": int(include_archived),
         },
@@ -552,6 +603,314 @@ def poll(ctx, peer, question, options, multiple, quiz, correct_option):
             "correct_option": correct_option,
         },
     )
+    out(r, ctx.obj["json"])
+
+
+@cli.command(context_settings=CTX)
+@click.pass_context
+def doctor(ctx):
+    """Диагностика: демон, сессия, экстракторы, кэши, подсказки."""
+    s, r = req("GET", "/doctor")
+    out(r, ctx.obj["json"])
+
+
+@cli.command(context_settings=CTX)
+@click.option("-n", "--limit", default=20)
+@click.option("--per-chat", default=3)
+@click.pass_context
+def inbox(ctx, limit, per_chat):
+    """Дайджест входящих: непрочитанные диалоги + свежие сообщения."""
+    s, r = req("GET", "/inbox", params={"limit": limit, "per_chat": per_chat})
+    if ctx.obj["json"]:
+        out(r, True)
+        return
+    for d in (r or {}).get("dialogs", []):
+        uname = f"@{d['username']}" if d.get("username") else ""
+        print(f"== {d['name']} {uname} ({d['unread_count']} new) id={d['id']}")
+        out(d.get("recent") or [], False)
+
+
+@cli.command(context_settings=CTX)
+@click.option("--since", type=int, default=0)
+@click.option(
+    "--timeout", type=float, default=25.0, help="Ждать до N секунд (0 — сразу)"
+)
+@click.pass_context
+def wait(ctx, since, timeout):
+    """Ждать новые события демона (new/edit/delete). --since — seq из прошлого вывода."""
+    while True:
+        s, r = req(
+            "GET",
+            "/events",
+            params={"since": since, "wait": timeout},
+            timeout=timeout + 30,
+        )
+        for e in (r or {}).get("events", []):
+            print(
+                f"[{e['seq']}] {e['type']} peer={e['peer_id']} msg={e['msg_id']} "
+                f"from={e.get('sender_id')}: {(e.get('text') or '')[:160]}",
+                flush=True,
+            )
+            since = e["seq"]
+        if ctx.obj["json"]:
+            out(r, True)
+        if not (r or {}).get("events"):
+            break
+        if timeout == 0:
+            break
+
+
+@cli.command(context_settings=CTX)
+@click.option("-n", "--limit", default=50)
+@click.pass_context
+def audit(ctx, limit):
+    """Audit-лог действий агента (sessionID, инструмент, пир, статус)."""
+    s, r = req("GET", "/audit", params={"limit": limit})
+    out(r, ctx.obj["json"])
+
+
+@cli.command(name="peer-info", context_settings=CTX)
+@click.argument("peer")
+@click.option("--include-archived", is_flag=True)
+@click.pass_context
+def peer_info(ctx, peer, include_archived):
+    """Полная карточка пира: статус, premium, verified, about."""
+    s, r = req(
+        "GET",
+        "/peer_info",
+        params={"peer": peer, "include_archived": int(include_archived)},
+    )
+    out(r, ctx.obj["json"])
+
+
+@cli.command(context_settings=CTX)
+@click.argument("peer")
+@click.option("-n", "--limit", default=50)
+@click.pass_context
+def pinned(ctx, peer, limit):
+    """Закреплённые сообщения чата."""
+    s, r = req("GET", "/pinned", params={"peer": peer, "limit": limit})
+    out(r, ctx.obj["json"])
+
+
+@cli.command(context_settings=CTX)
+@click.argument("peer")
+@click.option("--include-archived", is_flag=True)
+@click.pass_context
+def topics(ctx, peer, include_archived):
+    """Топики форум-супергруппы (id для --thread)."""
+    s, r = req(
+        "GET",
+        "/topics",
+        params={"peer": peer, "include_archived": int(include_archived)},
+    )
+    out(r, ctx.obj["json"])
+
+
+@cli.command(name="draft-save", context_settings=CTX)
+@click.argument("peer")
+@click.argument("text", nargs=-1, required=True)
+@click.option("--reply-to", type=int, default=None)
+@click.pass_context
+def draft_save(ctx, peer, text, reply_to):
+    """Сохранить черновик в чате."""
+    s, r = req(
+        "POST", "/draft", {"peer": peer, "text": " ".join(text), "reply_to": reply_to}
+    )
+    out(r, ctx.obj["json"])
+
+
+@cli.command(name="draft-get", context_settings=CTX)
+@click.argument("peer")
+@click.pass_context
+def draft_get(ctx, peer):
+    """Текущий черновик в чате."""
+    s, r = req("GET", "/draft", params={"peer": peer})
+    out(r, ctx.obj["json"])
+
+
+@cli.command(context_settings=CTX)
+@click.argument("peer")
+@click.option("--format", "fmt", type=click.Choice(["md", "json"]), default="md")
+@click.option("-n", "--limit", default=1000)
+@click.option("--media", is_flag=True, help="Скачать медиа рядом с экспортом")
+@click.option("--max-media", default=50)
+@click.pass_context
+def export(ctx, peer, fmt, limit, media, max_media):
+    """Экспорт истории чата в файл ~/.local/share/tg-agent/exports/."""
+    s, r = req(
+        "GET",
+        "/export",
+        params={
+            "peer": peer,
+            "format": fmt,
+            "limit": limit,
+            "media": int(media),
+            "max_media": max_media,
+        },
+        timeout=900,
+    )
+    out(r, ctx.obj["json"])
+
+
+@cli.command(name="prune-cache", context_settings=CTX)
+@click.option("--max-mb", type=float, default=512.0)
+@click.pass_context
+def prune_cache(ctx, max_mb):
+    """Почистить кэш адаптированных медиа до max_mb (самые свежие остаются)."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from tg_agent import media_adapt
+
+    before = media_adapt.adapted_cache_bytes()
+    res = media_adapt.prune_adapted(int(max_mb * 1024 * 1024))
+    out({"before_bytes": before, "max_mb": max_mb, **res}, ctx.obj["json"])
+
+
+@cli.command(context_settings=CTX)
+@click.argument("peer")
+@click.argument("msg_id", type=int)
+@click.pass_context
+def buttons(ctx, peer, msg_id):
+    """Кнопки сообщения: index, row/col, текст, kind, стиль-цвет, data/url."""
+    s, r = req("GET", "/message", params={"peer": peer, "id": msg_id})
+    btns = (r or {}).get("buttons") or []
+    if ctx.obj["json"]:
+        out(btns, True)
+        return
+    for b in btns:
+        payload = (
+            b.get("data") or b.get("url") or b.get("query") or b.get("copy_text") or ""
+        )
+        style = f" style={b['style']}" if b.get("style") else ""
+        print(
+            f"[{b['index']}] r{b['row']}c{b['col']} {b['text']!r} kind={b['kind']}{style} {payload}"
+        )
+
+
+@cli.command(name="click", context_settings=CTX)
+@click.argument("peer")
+@click.argument("msg_id", type=int)
+@click.argument("index", type=int)
+@click.pass_context
+def click_btn(ctx, peer, msg_id, index):
+    """Нажать кнопку по flat-индексу (callback — реальный клик, url — вернёт ссылку)."""
+    s, r = req(
+        "POST", "/click_button", {"peer": peer, "msg_id": msg_id, "index": index}
+    )
+    out(r, ctx.obj["json"])
+
+
+@cli.command(name="bot-commands", context_settings=CTX)
+@click.argument("peer")
+@click.option("--lang", default="en")
+@click.pass_context
+def bot_commands(ctx, peer, lang):
+    """Команды бота из автодополнения Telegram."""
+    s, r = req("GET", "/bot_commands", params={"peer": peer, "lang": lang})
+    out(r, ctx.obj["json"])
+
+
+@cli.command(name="bot-info", context_settings=CTX)
+@click.argument("peer")
+@click.option("--lang", default="en")
+@click.pass_context
+def bot_info(ctx, peer, lang):
+    """Инфо о боте: описание, команды, menu-button (mini app)."""
+    s, r = req("GET", "/bot_info", params={"peer": peer, "lang": lang})
+    out(r, ctx.obj["json"])
+
+
+@cli.command(context_settings=CTX)
+@click.option(
+    "--peer", default=None, help="Чат, от которого открывается (по умолчанию = бот)"
+)
+@click.option("--bot", default=None, help="@username/id бота mini-app")
+@click.option(
+    "--short-name", default=None, help="short_name приложения (t.me/bot/<short_name>)"
+)
+@click.option("--url", default=None, help="Прямой URL приложения")
+@click.option(
+    "--msg", "msg_id", type=int, default=None, help="Сообщение с кнопкой-webview"
+)
+@click.option(
+    "--button", "button_index", type=int, default=None, help="Индекс кнопки-webview"
+)
+@click.option("--start-param", default=None)
+@click.pass_context
+def webapp(ctx, peer, bot, short_name, url, msg_id, button_index, start_param):
+    """Открыть Mini App: аутентифицированный WebView URL + initData поля."""
+    s, r = req(
+        "POST",
+        "/webapp_open",
+        {
+            "peer": peer,
+            "bot": bot,
+            "short_name": short_name,
+            "url": url,
+            "msg_id": msg_id,
+            "button_index": button_index,
+            "start_param": start_param,
+        },
+        timeout=120,
+    )
+    out(r, ctx.obj["json"])
+
+
+@cli.command(context_settings=CTX)
+@click.argument("peer")
+@click.option("--vision", type=click.Choice(["text", "image", "video"]), default=None)
+@click.pass_context
+def photo(ctx, peer, vision):
+    """Фото профиля пира: скачать; с --vision — адаптация как в tg view."""
+    s, r = req("GET", "/profile_photo", params={"peer": peer}, timeout=300)
+    if not isinstance(r, dict) or not r.get("path"):
+        out(r, ctx.obj["json"])
+        return
+    if not vision and not ctx.obj["json"]:
+        print(r["path"])
+        return
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from tg_agent import media_adapt
+    from tg_agent.mcp_server import read_cfg
+
+    profile, source = media_adapt.resolve_profile(vision, read_cfg())
+    content, artifacts = media_adapt.adapt(
+        r["path"], "photo", meta={"kind": "photo"}, vision=profile
+    )
+    print(f"vision={profile} ({source}) file={r['path']}")
+    for b in content:
+        if b.get("type") == "text":
+            click.echo(b["text"])
+        else:
+            click.echo(f"[{b.get('type')}-блок, артефакты: {', '.join(artifacts)}]")
+    if ctx.obj["json"]:
+        click.echo(
+            json.dumps(
+                {"path": r["path"], "vision": profile, "artifacts": artifacts},
+                ensure_ascii=False,
+            )
+        )
+
+
+@cli.command(context_settings=CTX)
+@click.argument("peer")
+@click.argument("msg_id", type=int)
+@click.option("-n", "--limit", default=100)
+@click.pass_context
+def reactions(ctx, peer, msg_id, limit):
+    """Кто отреагировал на сообщение + счётчики по эмодзи."""
+    s, r = req("GET", "/reactions", params={"peer": peer, "id": msg_id, "limit": limit})
+    out(r, ctx.obj["json"])
+
+
+@cli.command(context_settings=CTX)
+@click.argument("peer")
+@click.argument("msg_id", type=int)
+@click.argument("option", type=int, help="Индекс варианта с 0")
+@click.pass_context
+def vote(ctx, peer, msg_id, option):
+    """Проголосовать в опросе."""
+    s, r = req("POST", "/poll_vote", {"peer": peer, "msg_id": msg_id, "option": option})
     out(r, ctx.obj["json"])
 
 

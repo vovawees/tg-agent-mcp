@@ -20,6 +20,7 @@ Vision-профиль агента (text|image|video) задаётся:
 """
 
 import argparse
+import fnmatch
 import json
 import os
 import sys
@@ -67,6 +68,10 @@ def read_cfg() -> dict:
 class DaemonClient:
     def __init__(self):
         self._cache = None
+        self.session_id = (
+            None  # ai.opencode/sessionID текущего вызова (для audit в демоне)
+        )
+        self.profile_info = {}  # readonly/disabled/active_tools — выставляет Server
 
     def _base_token(self):
         cfg = read_cfg()
@@ -84,15 +89,13 @@ class DaemonClient:
             if qs:
                 url += "?" + qs
         data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(
-            url,
-            data=data,
-            method=method,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-            },
-        )
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+        if self.session_id:
+            headers["X-Agent-Session"] = str(self.session_id)
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read().decode()
@@ -151,6 +154,75 @@ def peer_prop(
     return {"type": "string", "description": desc}
 
 
+def format_prop():
+    return {
+        "type": "string",
+        "enum": ["compact", "json"],
+        "default": "compact",
+        "description": "compact — построчный текст (экономит контекст агента, "
+        "structuredContent всегда полный JSON); json — сырой JSON в текстовом блоке.",
+    }
+
+
+def _one_line(text, limit=200):
+    t = " ".join(str(text or "").split())
+    return t[:limit] + ("…" if len(t) > limit else "")
+
+
+def _media_suffix(m):
+    kind = m.get("media")
+    if not kind:
+        return ""
+    meta = m.get("media_meta") or {}
+    bits = [str(kind)]
+    if meta.get("duration_sec"):
+        bits.append(f"{meta['duration_sec']}s")
+    if meta.get("width") and meta.get("height"):
+        bits.append(f"{meta['width']}x{meta['height']}")
+    if meta.get("alt"):
+        bits.append(f"alt={meta['alt']}")
+    return " [" + " ".join(bits) + "]"
+
+
+def fmt_messages(msgs):
+    lines = []
+    for m in msgs or []:
+        if not isinstance(m, dict):
+            lines.append(str(m))
+            continue
+        date = (m.get("date") or "")[11:19] if m.get("date") else ""
+        mark = "→" if m.get("out") or m.get("out") == 1 else "←"
+        who = m.get("sender_name") or m.get("sender_id") or "?"
+        btn = f" [buttons:{len(m['buttons'])}]" if m.get("buttons") else ""
+        lines.append(
+            f"[{m.get('id')}] {date} {mark} {who}: {_one_line(m.get('text'))}{_media_suffix(m)}{btn}"
+        )
+    return "\n".join(lines) if lines else "(пусто)"
+
+
+def fmt_dialogs(dialogs):
+    lines = []
+    for d in dialogs or []:
+        uname = f"@{d['username']}" if d.get("username") else ""
+        unread = f" ({d['unread_count']} new)" if d.get("unread_count") else ""
+        last = _one_line(d.get("last_message"), 120)
+        lines.append(f"{d.get('id')} {d.get('name')} {uname}{unread} — {last}")
+    return "\n".join(lines) if lines else "(пусто)"
+
+
+def list_result(data, structured_key, args, formatter):
+    """Список: text — compact-строки (или JSON), structuredContent — полный JSON."""
+    structured = {structured_key: data}
+    if (args or {}).get("format") == "json":
+        text = json.dumps(data, ensure_ascii=False, indent=2)
+    else:
+        text = formatter(data)
+    return {
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": structured,
+    }
+
+
 def arch_prop():
     return {
         "type": "boolean",
@@ -193,8 +265,9 @@ DESTRUCTIVE = {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": 
 def t_capabilities(client, args):
     profile, source = media_adapt.resolve_profile(args.get("vision"), read_cfg())
     info = {
-        "server": SERVER_NAME,
+        "server": getattr(client, "server_name", SERVER_NAME),
         "version": __version__,
+        "profile": getattr(client, "profile_info", {}),
         "vision": {
             "effective": profile,
             "source": source,
@@ -231,47 +304,46 @@ def t_resolve_peer(client, args):
 
 
 def t_dialogs(client, args):
-    return text_result(
-        client.get(
-            "/dialogs",
-            {
-                "limit": args.get("limit", 50),
-                "q": args.get("q"),
-                "include_archived": 1 if args.get("include_archived") else 0,
-            },
-        ),
-        structured_key="dialogs",
+    data = client.get(
+        "/dialogs",
+        {
+            "limit": args.get("limit", 50),
+            "q": args.get("q"),
+            "include_archived": 1 if args.get("include_archived") else 0,
+        },
     )
+    return list_result(data, "dialogs", args, fmt_dialogs)
 
 
 def t_history(client, args):
-    return text_result(
-        client.get(
-            "/history",
-            {
-                "peer": args["peer"],
-                "limit": args.get("limit", 30),
-                "before_id": args.get("before_id"),
-                "include_archived": 1 if args.get("include_archived") else 0,
-            },
-        ),
-        structured_key="messages",
+    data = client.get(
+        "/history",
+        {
+            "peer": args["peer"],
+            "limit": args.get("limit", 30),
+            "before_id": args.get("before_id"),
+            "thread_id": args.get("thread_id"),
+            "include_archived": 1 if args.get("include_archived") else 0,
+        },
     )
+    return list_result(data, "messages", args, fmt_messages)
 
 
 def t_search(client, args):
-    return text_result(
-        client.get(
-            "/search",
-            {
-                "q": args["q"],
-                "peer": args.get("peer"),
-                "limit": args.get("limit", 30),
-                "include_archived": 1 if args.get("include_archived") else 0,
-            },
-        ),
-        structured_key="messages",
+    data = client.get(
+        "/search",
+        {
+            "q": args["q"],
+            "peer": args.get("peer"),
+            "limit": args.get("limit", 30),
+            "media": args.get("media"),
+            "from_user": args.get("from_user"),
+            "min_date": args.get("min_date"),
+            "max_date": args.get("max_date"),
+            "include_archived": 1 if args.get("include_archived") else 0,
+        },
     )
+    return list_result(data, "messages", args, fmt_messages)
 
 
 def t_contacts(client, args):
@@ -291,27 +363,23 @@ def t_participants(client, args):
 
 
 def t_log_recent(client, args):
-    return text_result(
-        client.get(
-            "/log/recent",
-            {"peer_id": args.get("peer_id"), "limit": args.get("limit", 30)},
-        ),
-        structured_key="messages",
+    data = client.get(
+        "/log/recent",
+        {"peer_id": args.get("peer_id"), "limit": args.get("limit", 30)},
     )
+    return list_result(data, "messages", args, fmt_messages)
 
 
 def t_log_search(client, args):
-    return text_result(
-        client.get(
-            "/log/search",
-            {
-                "q": args["q"],
-                "peer_id": args.get("peer_id"),
-                "limit": args.get("limit", 30),
-            },
-        ),
-        structured_key="messages",
+    data = client.get(
+        "/log/search",
+        {
+            "q": args["q"],
+            "peer_id": args.get("peer_id"),
+            "limit": args.get("limit", 30),
+        },
     )
+    return list_result(data, "messages", args, fmt_messages)
 
 
 def t_recents(client, args):
@@ -417,6 +485,9 @@ def t_send_text(client, args):
                 "peer": args["peer"],
                 "text": args["text"],
                 "reply_to": args.get("reply_to"),
+                "thread_id": args.get("thread_id"),
+                "schedule_in_seconds": args.get("schedule_in_seconds"),
+                "schedule_at": args.get("schedule_at"),
                 "silent": args.get("silent", False),
                 "parse_mode": args.get("parse_mode") or "",
                 "link_preview": args.get("link_preview", True),
@@ -433,6 +504,9 @@ def t_send_file(client, args):
         "path": args["path"],
         "caption": args.get("caption"),
         "reply_to": args.get("reply_to"),
+        "thread_id": args.get("thread_id"),
+        "schedule_in_seconds": args.get("schedule_in_seconds"),
+        "schedule_at": args.get("schedule_at"),
         "silent": args.get("silent", False),
         "include_archived": 1 if args.get("include_archived") else 0,
         "force_document": kind == "document",
@@ -607,6 +681,300 @@ def t_script(client, args):
     if not (body.get("code") or body.get("path")):
         raise ToolError("tg_script: нужен code или path")
     return text_result(client.post("/script", body, timeout=timeout + 60))
+
+
+def t_inbox(client, args):
+    data = client.get(
+        "/inbox",
+        {"limit": args.get("limit", 20), "per_chat": args.get("per_chat", 3)},
+    )
+    if (args or {}).get("format") == "json":
+        return text_result(data, structured_key="dialogs")
+    lines = []
+    for d in data.get("dialogs", []):
+        uname = f"@{d['username']}" if d.get("username") else ""
+        lines.append(
+            f"== {d.get('name')} {uname} ({d.get('unread_count')} new) id={d.get('id')}"
+        )
+        lines.append(fmt_messages(d.get("recent")))
+    return {
+        "content": [
+            {
+                "type": "text",
+                "text": "\n".join(lines) if lines else "(нет непрочитанных)",
+            }
+        ],
+        "structuredContent": data,
+    }
+
+
+def t_wait_event(client, args):
+    timeout = float(args.get("timeout", 25))
+    data = client.get(
+        "/events",
+        {"since": args.get("since", 0), "wait": timeout},
+        timeout=timeout + 30,
+    )
+    evs = data.get("events", [])
+    lines = []
+    for e in evs:
+        lines.append(
+            f"[{e.get('seq')}] {e.get('type')} peer={e.get('peer_id')} "
+            f"msg={e.get('msg_id')} from={e.get('sender_id')}: {_one_line(e.get('text'), 160)}"
+            + (f" [{e['media']}]" if e.get("media") else "")
+        )
+    return {
+        "content": [
+            {
+                "type": "text",
+                "text": "\n".join(lines) if lines else "(нет новых событий)",
+            }
+        ],
+        "structuredContent": data,
+    }
+
+
+def t_audit(client, args):
+    return text_result(
+        client.get("/audit", {"limit": args.get("limit", 50)}), structured_key="audit"
+    )
+
+
+def t_doctor(client, args):
+    from . import doctor as doctor_mod
+
+    info = {
+        "static": doctor_mod.collect_static(cfg=read_cfg()),
+        "mcp": {
+            "server_name": getattr(client, "server_name", SERVER_NAME),
+            "profile": getattr(client, "profile_info", {}),
+            "opencode_registered": None,
+        },
+        "daemon": None,
+    }
+    # Локальная проверка: прописан ли этот MCP в opencode.json и путь живой?
+    try:
+        oc_path = Path.home() / ".config" / "opencode" / "opencode.json"
+        oc = json.loads(oc_path.read_text()) if oc_path.exists() else {}
+        servers = (oc.get("mcp") or {}).get("servers") or {}
+        found = []
+        for name, srv in servers.items():
+            cmd = (srv or {}).get("command") or []
+            joined = " ".join(str(c) for c in cmd)
+            if "tg-mcp" in joined or "mcp_server" in joined:
+                found.append(
+                    {
+                        "name": name,
+                        "command": cmd,
+                        "command_exists": bool(cmd) and Path(str(cmd[0])).exists(),
+                    }
+                )
+        info["mcp"]["opencode_registered"] = bool(found)
+        info["mcp"]["opencode_servers"] = found
+    except Exception as e:  # noqa: BLE001
+        info["mcp"]["opencode_registered"] = f"error: {e}"
+    try:
+        info["daemon"] = client.get("/doctor", timeout=15)
+    except ToolError as e:
+        info["daemon"] = {"available": False, "error": str(e)}
+    return text_result(info)
+
+
+def t_peer_info(client, args):
+    return text_result(
+        client.get(
+            "/peer_info",
+            {
+                "peer": args["peer"],
+                "include_archived": 1 if args.get("include_archived") else 0,
+            },
+        )
+    )
+
+
+def t_pinned(client, args):
+    data = client.get(
+        "/pinned",
+        {
+            "peer": args["peer"],
+            "limit": args.get("limit", 50),
+            "include_archived": 1 if args.get("include_archived") else 0,
+        },
+    )
+    return list_result(data, "messages", args, fmt_messages)
+
+
+def t_topics(client, args):
+    return text_result(
+        client.get(
+            "/topics",
+            {
+                "peer": args["peer"],
+                "include_archived": 1 if args.get("include_archived") else 0,
+            },
+        ),
+        structured_key="topics",
+    )
+
+
+def t_save_draft(client, args):
+    return text_result(
+        client.post(
+            "/draft",
+            {
+                "peer": args["peer"],
+                "text": args["text"],
+                "reply_to": args.get("reply_to"),
+                "include_archived": 1 if args.get("include_archived") else 0,
+            },
+        )
+    )
+
+
+def t_get_draft(client, args):
+    return text_result(
+        client.get(
+            "/draft",
+            {
+                "peer": args["peer"],
+                "include_archived": 1 if args.get("include_archived") else 0,
+            },
+        )
+    )
+
+
+def t_export_chat(client, args):
+    return text_result(
+        client.get(
+            "/export",
+            {
+                "peer": args["peer"],
+                "format": args.get("format", "md"),
+                "limit": args.get("limit", 1000),
+                "media": 1 if args.get("media") else 0,
+                "max_media": args.get("max_media", 50),
+                "include_archived": 1 if args.get("include_archived") else 0,
+            },
+            timeout=900,
+        )
+    )
+
+
+def t_prune_cache(client, args):
+    max_mb = float(args.get("max_mb", 512))
+    return text_result(
+        {
+            "before_mb": round(media_adapt.adapted_cache_bytes() / (1024 * 1024), 2),
+            **media_adapt.prune_adapted(int(max_mb * 1024 * 1024)),
+            "max_mb": max_mb,
+        }
+    )
+
+
+def t_click_button(client, args):
+    return text_result(
+        client.post(
+            "/click_button",
+            {
+                "peer": args["peer"],
+                "msg_id": args["msg_id"],
+                "index": args.get("index"),
+                "row": args.get("row"),
+                "col": args.get("col"),
+                "text": args.get("text"),
+                "include_archived": 1 if args.get("include_archived") else 0,
+            },
+        )
+    )
+
+
+def t_bot_commands(client, args):
+    return text_result(
+        client.get(
+            "/bot_commands",
+            {"peer": args["peer"], "lang": args.get("lang")},
+            timeout=60,
+        )
+    )
+
+
+def t_bot_info(client, args):
+    return text_result(
+        client.get(
+            "/bot_info", {"peer": args["peer"], "lang": args.get("lang")}, timeout=60
+        )
+    )
+
+
+def t_open_webapp(client, args):
+    return text_result(
+        client.post(
+            "/webapp_open",
+            {
+                "peer": args.get("peer"),
+                "bot": args.get("bot"),
+                "short_name": args.get("short_name"),
+                "url": args.get("url"),
+                "msg_id": args.get("msg_id"),
+                "button_index": args.get("button_index"),
+                "platform": args.get("platform"),
+                "start_param": args.get("start_param"),
+                "include_archived": 1 if args.get("include_archived") else 0,
+            },
+            timeout=120,
+        )
+    )
+
+
+def t_view_profile_photo(client, args):
+    peer = args["peer"]
+    dl = client.get("/profile_photo", {"peer": peer}, timeout=300)
+    profile, source = media_adapt.resolve_profile(args.get("vision"), read_cfg())
+    content, artifacts = media_adapt.adapt(
+        dl["path"], "photo", meta={"kind": "photo"}, vision=profile
+    )
+    header = f"[tg_view_profile_photo peer={peer} vision={profile} ({source})]\n"
+    if content and content[0].get("type") == "text":
+        content[0] = {"type": "text", "text": header + content[0]["text"]}
+    else:
+        content.insert(0, {"type": "text", "text": header.rstrip()})
+    return {
+        "content": content,
+        "structuredContent": {
+            "path": dl["path"],
+            "peer": dl.get("peer"),
+            "vision": profile,
+            "artifacts": artifacts,
+        },
+    }
+
+
+def t_message_reactions(client, args):
+    return text_result(
+        client.get(
+            "/reactions",
+            {
+                "peer": args["peer"],
+                "id": args["msg_id"],
+                "limit": args.get("limit", 100),
+            },
+            timeout=120,
+        )
+    )
+
+
+def t_vote_poll(client, args):
+    return text_result(
+        client.post(
+            "/poll_vote",
+            {
+                "peer": args["peer"],
+                "msg_id": args["msg_id"],
+                "option": args["option"],
+                "include_archived": 1 if args.get("include_archived") else 0,
+            },
+        )
+    )
 
 
 TOOLS = [
@@ -1019,7 +1387,293 @@ TOOLS = [
         ),
         "handler": t_script,
     },
+    {
+        "name": "tg_inbox",
+        "annotations": READ,
+        "description": "Дайджест входящих одним вызовом: непрочитанные диалоги + "
+        "свежие сообщения по каждому. Дешевле, чем dialogs+history по чатам.",
+        "inputSchema": S(
+            {
+                "limit": {"type": "integer", "default": 20},
+                "per_chat": {"type": "integer", "default": 3},
+                "format": format_prop(),
+            }
+        ),
+        "handler": t_inbox,
+    },
+    {
+        "name": "tg_wait_event",
+        "annotations": READ,
+        "description": "Подождать новых событий демона (long-poll, до timeout сек): "
+        "new/edit/delete сообщений. since — seq из прошлого ответа "
+        "(structuredContent.seq); без него — с начала буфера.",
+        "inputSchema": S(
+            {"since": {"type": "integer"}, "timeout": {"type": "number", "default": 25}}
+        ),
+        "handler": t_wait_event,
+    },
+    {
+        "name": "tg_audit",
+        "annotations": READ,
+        "description": "Audit-лог действий агента в демоне: время, OpenCode sessionID, "
+        "инструмент/путь, пир, HTTP-статус. Кто и что делал от твоего имени.",
+        "inputSchema": S({"limit": {"type": "integer", "default": 50}}),
+        "handler": t_audit,
+    },
+    {
+        "name": "tg_doctor",
+        "annotations": READ,
+        "description": "Диагностика в одном вызове: демон/сессия/экстракторы/кэши, "
+        "регистрация MCP в OpenCode, vision-профиль, подсказки починок.",
+        "inputSchema": S({}),
+        "handler": t_doctor,
+    },
+    {
+        "name": "tg_peer_info",
+        "annotations": READ,
+        "description": "Полная карточка пира: тип, имя, username, статус/был онлайн, "
+        "premium, verified, about (если Telegram отдаёт).",
+        "inputSchema": S({"peer": peer_prop(), "include_archived": arch_prop()}),
+        "handler": t_peer_info,
+    },
+    {
+        "name": "tg_pinned_messages",
+        "annotations": READ,
+        "description": "Закреплённые сообщения чата/канала.",
+        "inputSchema": S(
+            {
+                "peer": peer_prop(),
+                "limit": {"type": "integer", "default": 50},
+                "format": format_prop(),
+                "include_archived": arch_prop(),
+            }
+        ),
+        "handler": t_pinned,
+    },
+    {
+        "name": "tg_topics",
+        "annotations": READ,
+        "description": "Топики форум-супергруппы: id + заголовок. id используется как "
+        "thread_id в tg_send_text/tg_history.",
+        "inputSchema": S({"peer": peer_prop(), "include_archived": arch_prop()}),
+        "handler": t_topics,
+    },
+    {
+        "name": "tg_save_draft",
+        "annotations": WRITE,
+        "description": "Сохранить черновик сообщения в чате (пустой текст — очистить).",
+        "inputSchema": S(
+            {
+                "peer": peer_prop(),
+                "text": {"type": "string"},
+                "reply_to": {"type": "integer"},
+                "include_archived": arch_prop(),
+            }
+        ),
+        "handler": t_save_draft,
+    },
+    {
+        "name": "tg_get_draft",
+        "annotations": READ,
+        "description": "Текущий черновик в чате (текст + reply_to), пусто если нет.",
+        "inputSchema": S({"peer": peer_prop(), "include_archived": arch_prop()}),
+        "handler": t_get_draft,
+    },
+    {
+        "name": "tg_export_chat",
+        "annotations": READ,
+        "description": "Экспорт истории чата в файл (md/json, хронологический порядок). "
+        "Опционально скачивает медиа (max_media шт.) рядом. Возвращает путь и число сообщений.",
+        "inputSchema": S(
+            {
+                "peer": peer_prop(),
+                "format": {"type": "string", "enum": ["md", "json"], "default": "md"},
+                "limit": {"type": "integer", "default": 1000},
+                "media": {"type": "boolean", "default": False},
+                "max_media": {"type": "integer", "default": 50},
+                "include_archived": arch_prop(),
+            }
+        ),
+        "handler": t_export_chat,
+    },
+    {
+        "name": "tg_prune_cache",
+        "annotations": WRITE,
+        "description": "Почистить кэш адаптированных медиа (кадры/превью/OCR-артефакты), "
+        "оставив не больше max_mb самых свежих. Исходные скачанные файлы не трогает.",
+        "inputSchema": S({"max_mb": {"type": "number", "default": 512}}),
+        "handler": t_prune_cache,
+    },
+    {
+        "name": "tg_click_button",
+        "annotations": WRITE,
+        "description": "Нажать кнопку в сообщении бота/канала. Кнопки видны в tg_message_info/tg_history "
+        "(поле buttons: index, row/col, text, kind, style-цвет, data/url). "
+        "kind=callback — реальный клик (ответ бота в message/alert/url); "
+        "url/webview — вернёт action=open_url (webview — через tg_open_webapp); "
+        "reply-клавиатура — отправит текст кнопки. Ищи кнопка по index, row+col или точному text.",
+        "inputSchema": S(
+            {
+                "peer": peer_prop(),
+                "msg_id": {"type": "integer"},
+                "index": {"type": "integer", "description": "flat-индекс кнопки"},
+                "row": {"type": "integer"},
+                "col": {"type": "integer"},
+                "text": {"type": "string", "description": "точный текст кнопки"},
+                "include_archived": arch_prop(),
+            }
+        ),
+        "handler": t_click_button,
+    },
+    {
+        "name": "tg_bot_commands",
+        "annotations": READ,
+        "description": "Команды бота (из автодополнения Telegram): /command + описание. "
+        "Отправляются обычным tg_send_text текстом '/команда аргументы'.",
+        "inputSchema": S(
+            {
+                "peer": peer_prop("Бот: @username/id"),
+                "lang": {"type": "string", "default": "en"},
+            }
+        ),
+        "handler": t_bot_commands,
+    },
+    {
+        "name": "tg_bot_info",
+        "annotations": READ,
+        "description": "Информация о боте: имя, описание, команды и menu-button "
+        "(commands или webapp-miniapp с url/short_name, если есть).",
+        "inputSchema": S(
+            {
+                "peer": peer_prop("Бот: @username/id"),
+                "lang": {"type": "string", "default": "en"},
+            }
+        ),
+        "handler": t_bot_info,
+    },
+    {
+        "name": "tg_open_webapp",
+        "annotations": WRITE,
+        "description": "Открыть Mini App: возвращает аутентифицированный WebView URL и распарсенный "
+        "initData (user/hash/auth_date/query_id/start_param). Режимы: "
+        "{bot, short_name} | {bot, url} | {peer, msg_id, button_index} — кнопка-webview. "
+        "UI приложения не рендерится: агент открывает URL или дёргает API приложения с initData.",
+        "inputSchema": S(
+            {
+                "peer": peer_prop(
+                    "Чат, от имени которого открывается (по умолчанию = бот)"
+                ),
+                "bot": peer_prop("Бот mini-app: @username/id"),
+                "short_name": {
+                    "type": "string",
+                    "description": "short_name приложения, напр. из t.me/bot/app",
+                },
+                "url": {"type": "string", "description": "прямой https URL приложения"},
+                "msg_id": {"type": "integer"},
+                "button_index": {"type": "integer"},
+                "platform": {"type": "string", "default": "android"},
+                "start_param": {"type": "string"},
+                "include_archived": arch_prop(),
+            }
+        ),
+        "handler": t_open_webapp,
+    },
+    {
+        "name": "tg_view_profile_photo",
+        "annotations": READ,
+        "description": "Фото профиля пира глазами агента (vision-профиль как tg_view_media): "
+        "image — картинкой, text — OCR+метаданные.",
+        "inputSchema": S({"peer": peer_prop(), "vision": vision_prop()}),
+        "handler": t_view_profile_photo,
+    },
+    {
+        "name": "tg_message_reactions",
+        "annotations": READ,
+        "description": "Кто и как отреагировал на сообщение: counts по эмодзи + who (user_id, эмодзи, дата).",
+        "inputSchema": S(
+            {
+                "peer": peer_prop(),
+                "msg_id": {"type": "integer"},
+                "limit": {"type": "integer", "default": 100},
+            }
+        ),
+        "handler": t_message_reactions,
+    },
+    {
+        "name": "tg_vote_poll",
+        "annotations": WRITE,
+        "description": "Проголосовать в опросе (option — индекс варианта с 0). Возвращает опрос с обновлёнными счётчиками.",
+        "inputSchema": S(
+            {
+                "peer": peer_prop(),
+                "msg_id": {"type": "integer"},
+                "option": {"type": "integer"},
+                "include_archived": arch_prop(),
+            }
+        ),
+        "handler": t_vote_poll,
+    },
 ]
+
+# Дополнительные параметры схем (v0.3): compact-формат, топики, отложенная отправка.
+_SCHEDULE_PROPS = {
+    "schedule_in_seconds": {
+        "type": "number",
+        "description": "Отправить через N секунд (отложенная отправка Telegram)",
+    },
+    "schedule_at": {
+        "type": "string",
+        "description": "Отправить в ISO-дату/время (напр. 2026-12-16T10:00:00+03:00)",
+    },
+    "thread_id": {
+        "type": "integer",
+        "description": "Топик форум-группы (из tg_topics)",
+    },
+}
+for _t in TOOLS:
+    _extra = {}
+    if _t["name"] in (
+        "tg_history",
+        "tg_search",
+        "tg_dialogs",
+        "tg_log_recent",
+        "tg_log_search",
+    ):
+        _extra["format"] = format_prop()
+    if _t["name"] == "tg_history":
+        _extra["thread_id"] = _SCHEDULE_PROPS["thread_id"]
+    if _t["name"] == "tg_search":
+        _extra.update(
+            {
+                "media": {
+                    "type": "string",
+                    "enum": [
+                        "photos",
+                        "videos",
+                        "voice",
+                        "documents",
+                        "audio",
+                        "links",
+                        "gifs",
+                        "pinned",
+                    ],
+                    "description": "Фильтр по типу медиа",
+                },
+                "from_user": peer_prop("Только сообщения этого отправителя"),
+                "min_date": {
+                    "type": "string",
+                    "description": "ISO-дата снизу (включительно)",
+                },
+                "max_date": {
+                    "type": "string",
+                    "description": "ISO-дата сверху (включительно)",
+                },
+            }
+        )
+    if _t["name"] in ("tg_send_text", "tg_send_file"):
+        _extra.update(_SCHEDULE_PROPS)
+    if _extra:
+        _t["inputSchema"]["properties"].update(_extra)
 
 TOOLS_BY_NAME = {t["name"]: t for t in TOOLS}
 
@@ -1096,7 +1750,15 @@ def instructions_text() -> str:
         "(tg_resolve_peer / tg_dialogs). "
         "Не утверждай, что видел/услышал медиа, если в ответе tg_view_media нет "
         "image-блоков, OCR или транскрипта. "
-        "tg_delete_messages с revoke=true удаляет и у собеседника."
+        "tg_delete_messages с revoke=true удаляет и у собеседника. "
+        "Ждать сообщения — tg_wait_event (long-poll), входящие одним вызовом — tg_inbox."
+        + (
+            " ВНИМАНИЕ: этот сервер в read-only/урезанном профиле "
+            "(TG_AGENT_READONLY/TG_AGENT_DISABLE_TOOLS) — записывающих инструментов может не быть."
+            if _env_truthy("TG_AGENT_READONLY")
+            or os.environ.get("TG_AGENT_DISABLE_TOOLS")
+            else ""
+        )
     )
 
 
@@ -1185,9 +1847,41 @@ def get_prompt(name, arguments):
 # --------------------------------------------------------------------------
 
 
+def _env_truthy(name):
+    return str(os.environ.get(name, "")).lower() in ("1", "true", "yes", "on")
+
+
 class Server:
-    def __init__(self, client=None):
+    def __init__(
+        self, client=None, *, readonly=None, disable_patterns=None, server_name=None
+    ):
         self.client = client or DaemonClient()
+        self.name = server_name or os.environ.get("TG_AGENT_SERVER_NAME") or SERVER_NAME
+        if readonly is None:
+            readonly = _env_truthy("TG_AGENT_READONLY")
+        if disable_patterns is None:
+            raw = os.environ.get("TG_AGENT_DISABLE_TOOLS", "")
+            disable_patterns = [p.strip() for p in raw.split(",") if p.strip()]
+        self.readonly = bool(readonly)
+        self.disable_patterns = list(disable_patterns or [])
+
+        def _allowed(t):
+            if self.readonly and not t["annotations"].get("readOnlyHint"):
+                return False
+            return not any(
+                fnmatch.fnmatch(t["name"], pat) for pat in self.disable_patterns
+            )
+
+        self.tools = [t for t in TOOLS if _allowed(t)]
+        self.tools_by_name = {t["name"]: t for t in self.tools}
+        self.client.server_name = self.name
+        self.client.profile_info = {
+            "server_name": self.name,
+            "readonly": self.readonly,
+            "disable_patterns": self.disable_patterns,
+            "active_tools": len(self.tools),
+            "total_tools": len(TOOLS),
+        }
 
     def handle(self, req: dict):
         """-> ответ dict или None (уведомление)."""
@@ -1226,7 +1920,7 @@ class Server:
                             "resources": {"subscribe": False, "listChanged": False},
                             "prompts": {"listChanged": False},
                         },
-                        "serverInfo": {"name": SERVER_NAME, "version": __version__},
+                        "serverInfo": {"name": self.name, "version": __version__},
                         "instructions": instructions_text(),
                     }
                 )
@@ -1235,17 +1929,25 @@ class Server:
             if method == "ping":
                 return ok({})
             if method == "tools/list":
-                return ok({"tools": [public_tool(t) for t in TOOLS]})
+                return ok({"tools": [public_tool(t) for t in self.tools]})
             if method == "tools/call":
                 name = params.get("name", "")
                 args = params.get("arguments") or {}
-                tool = TOOLS_BY_NAME.get(name)
+                meta = params.get("_meta") or {}
+                if meta.get("ai.opencode/sessionID"):
+                    self.client.session_id = meta["ai.opencode/sessionID"]
+                tool = self.tools_by_name.get(name)
                 if tool is None:
+                    known = name in TOOLS_BY_NAME
+                    text = (
+                        f"tool {name} disabled by profile "
+                        f"(TG_AGENT_READONLY/TG_AGENT_DISABLE_TOOLS)"
+                        if known
+                        else f"unknown tool {name}"
+                    )
                     return ok(
                         {
-                            "content": [
-                                {"type": "text", "text": f"unknown tool {name}"}
-                            ],
+                            "content": [{"type": "text", "text": text}],
                             "isError": True,
                         }
                     )
@@ -1284,7 +1986,7 @@ class Server:
             return err(-32603, f"internal error: {e}")
 
     def serve_stdio(self):
-        log(f"{SERVER_NAME} mcp v{__version__} tools={len(TOOLS)}")
+        log(f"{self.name} mcp v{__version__} tools={len(self.tools)}/{len(TOOLS)}")
         for line in sys.stdin:
             line = line.strip()
             if not line:
@@ -1299,6 +2001,86 @@ class Server:
                 sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
                 sys.stdout.flush()
 
+    def serve_http(self, host: str, port: int):
+        """Streamable-HTTP-подобный транспорт: POST /mcp (JSON-RPC), GET /healthz.
+
+        Stateless: Mcp-Session-Id выдаётся на initialize и дальше не требуется
+        (клиенты OpenCode remote это принимают). Auth — env TG_MCP_TOKEN (Bearer),
+        если задан. Слушай только loopback, если не понимаешь последствий.
+        """
+        import hmac as _hmac
+        import uuid as _uuid
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        server = self
+        mcp_token = os.environ.get("TG_MCP_TOKEN", "")
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                log("http:", fmt % args)
+
+            def _send(self, code, obj=None, extra_headers=None):
+                body = (
+                    b"" if obj is None else json.dumps(obj, ensure_ascii=False).encode()
+                )
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                for k, v in (extra_headers or {}).items():
+                    self.send_header(k, v)
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == "/healthz":
+                    self._send(
+                        200,
+                        {"ok": True, "server": server.name, "tools": len(server.tools)},
+                    )
+                elif self.path == "/mcp":
+                    self._send(405, {"error": "POST /mcp only (stateless mode)"})
+                else:
+                    self._send(404, {"error": "not found"})
+
+            def do_DELETE(self):
+                self._send(200, {})
+
+            def do_POST(self):
+                if self.path != "/mcp":
+                    return self._send(404, {"error": "not found"})
+                if mcp_token:
+                    auth = self.headers.get("Authorization", "")
+                    if not auth.startswith("Bearer ") or not _hmac.compare_digest(
+                        auth[7:], mcp_token
+                    ):
+                        return self._send(401, {"error": "unauthorized"})
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b"{}"
+                try:
+                    req = json.loads(raw.decode() or "{}")
+                except ValueError:
+                    return self._send(400, {"error": "bad json"})
+                resp = server.handle(req)
+                headers = {}
+                if req.get("method") == "initialize":
+                    headers["Mcp-Session-Id"] = str(_uuid.uuid4())
+                if resp is None:
+                    return self._send(202, None, headers)
+                return self._send(200, resp, headers)
+
+        httpd = ThreadingHTTPServer((host, port), Handler)
+        log(
+            f"{self.name} http listening on http://{host}:{port}/mcp "
+            f"(tools={len(self.tools)}/{len(TOOLS)}, auth={'on' if mcp_token else 'off'})"
+        )
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
 
 def main():
     ap = argparse.ArgumentParser(prog="tg-mcp")
@@ -1310,12 +2092,26 @@ def main():
     ap.add_argument(
         "--list-tools",
         action="store_true",
-        help="список инструментов JSON в stdout и выход",
+        help="список инструментов JSON в stdout и выход (с учётом readonly/disable-фильтров)",
+    )
+    ap.add_argument(
+        "--http",
+        metavar="HOST:PORT",
+        default=None,
+        help="HTTP-транспорт вместо stdio, напр. --http 127.0.0.1:8788 (auth: TG_MCP_TOKEN)",
     )
     args = ap.parse_args()
     server = Server()
     if args.list_tools:
-        print(json.dumps([public_tool(t) for t in TOOLS], ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                [public_tool(t) for t in server.tools], ensure_ascii=False, indent=2
+            )
+        )
+        return
+    if args.http:
+        host, _, port = args.http.rpartition(":")
+        server.serve_http(host or "127.0.0.1", int(port or "8788"))
         return
     if args.check:
         res = server.handle(

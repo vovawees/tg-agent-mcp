@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import collections
 import fcntl
 import logging
 import logging.handlers
@@ -57,6 +58,93 @@ class Daemon:
         self._peer_cache: dict[int, set[str]] = {}
         self._archived: set[int] | None = None
         self._archived_at = 0.0
+        self._archived_lock = asyncio.Lock()
+        self._me_cache = None
+        self._me_at = 0.0
+        self._started_at = time.time()
+        self._writable_ids: set[int] | None = None
+        self._write_ts: collections.deque = collections.deque()
+        # Кольцевой буфер событий для long-poll /events (агенты ждут, а не поллят).
+        self._event_seq = 0
+        self._events: collections.deque = collections.deque(maxlen=300)
+
+    async def get_me_cached(self, ttl=300):
+        if self._me_cache is not None and time.time() - self._me_at < ttl:
+            return self._me_cache
+        me = await self.client.get_me()
+        self._me_cache, self._me_at = me, time.time()
+        return me
+
+    def push_event(self, kind, peer_id, msg_id, sender_id=None, text="", media=None):
+        self._event_seq += 1
+        self._events.append(
+            {
+                "seq": self._event_seq,
+                "type": kind,
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()),
+                "peer_id": peer_id,
+                "msg_id": msg_id,
+                "sender_id": sender_id,
+                "text": (text or "")[:300],
+                "media": media,
+            }
+        )
+        return self._event_seq
+
+    def events_since(self, since: int):
+        return [e for e in self._events if e["seq"] > since]
+
+    # ---------- guardrails: writable_peers + rate limit ----------
+    async def _resolve_writable_ids(self) -> set[int]:
+        if self._writable_ids is not None:
+            return self._writable_ids
+        ids: set[int] = set()
+        for entry in self.config.get("writable_peers") or []:
+            try:
+                peer = entry
+                if isinstance(peer, str):
+                    alias = api.load_aliases().get(peer.strip().lower())
+                    if alias is not None:
+                        peer = alias
+                    p = str(peer).strip()
+                    if p.lower() == "me":
+                        ids.add((await self.get_me_cached()).id)
+                        continue
+                    peer = (
+                        int(p)
+                        if p.lstrip("-").isdigit()
+                        else (p if p.startswith("@") else "@" + p)
+                    )
+                ent = await self.client.get_entity(peer)
+                ids.add(tl_utils.get_peer_id(ent))
+            except Exception:
+                log.exception("writable_peers: cannot resolve %r", entry)
+        self._writable_ids = ids
+        return ids
+
+    async def check_writable(self, entity) -> bool:
+        """True, если запись в этот чат разрешена (пустой writable_peers = везде)."""
+        if not (self.config.get("writable_peers") or []):
+            return True
+        allowed = await self._resolve_writable_ids()
+        try:
+            pid = tl_utils.get_peer_id(entity)
+        except Exception:
+            pid = getattr(entity, "id", None)
+        return pid in allowed
+
+    def rate_allow(self) -> bool:
+        """Лимит записывающих вызовов в минуту (config send_rate_per_min, 0=без лимита)."""
+        limit = int(self.config.get("send_rate_per_min") or 0)
+        if limit <= 0:
+            return True
+        now = time.monotonic()
+        while self._write_ts and now - self._write_ts[0] > 60:
+            self._write_ts.popleft()
+        if len(self._write_ts) >= limit:
+            return False
+        self._write_ts.append(now)
+        return True
 
     async def peer_keys(self, peer_id):
         """Множество строк-ключей для матчинга фильтров: id и username (lower)."""
@@ -80,25 +168,28 @@ class Daemon:
         return keys
 
     async def archived_peer_ids(self) -> set[int]:
-        """ID архивных чатов (marked ids), кэш 120 сек."""
+        """ID архивных чатов (marked ids), кэш 120 сек, без stampede под локом."""
         if self._archived is not None and time.time() - self._archived_at < 120:
             return self._archived
-        ids: set[int] = set()
-        try:
-            async for d in self.client.iter_dialogs(archived=True, limit=None):
-                try:
-                    ids.add(tl_utils.get_peer_id(d.entity))
-                except Exception:
+        async with self._archived_lock:
+            if self._archived is not None and time.time() - self._archived_at < 120:
+                return self._archived
+            ids: set[int] = set()
+            try:
+                async for d in self.client.iter_dialogs(archived=True, limit=None):
                     try:
-                        ids.add(d.id)
+                        ids.add(tl_utils.get_peer_id(d.entity))
                     except Exception:
-                        pass
-        except Exception:
-            log.exception("failed to fetch archived dialogs")
-        self._archived = ids
-        self._archived_at = time.time()
-        log.info("archived peers: %d", len(ids))
-        return ids
+                        try:
+                            ids.add(d.id)
+                        except Exception:
+                            pass
+            except Exception:
+                log.exception("failed to fetch archived dialogs")
+            self._archived = ids
+            self._archived_at = time.time()
+            log.info("archived peers: %d", len(ids))
+            return ids
 
     async def recent_stickers(self):
         from telethon.tl.functions.messages import GetRecentStickersRequest
@@ -162,9 +253,7 @@ class Daemon:
             sender_name = tl_utils.get_display_name(sender) if sender else None
             chat = await event.get_chat()
             peer_name = tl_utils.get_display_name(chat) if chat else None
-            media = None
-            if event.message.media is not None:
-                media = type(event.message.media).__name__
+            media = api.media_kind(event.message)
             self.db.insert(
                 peer_id=event.chat_id,
                 msg_id=event.id,
@@ -178,10 +267,55 @@ class Daemon:
             )
         except Exception:
             log.exception("failed to log message")
+        self.push_event(
+            "new",
+            event.chat_id,
+            event.id,
+            sender_id=event.sender_id,
+            text=event.raw_text or "",
+            media=api.media_kind(event.message),
+        )
         try:
             await self.triggers.handle_event(event)
         except Exception:
             log.exception("trigger dispatch failed")
+
+    async def _on_edited_message(self, event):
+        """Правка: обновляем лог, пушим событие и диспатчим триггеры по новому тексту."""
+        try:
+            if event.chat_id in await self.archived_peer_ids():
+                return
+        except Exception:
+            pass
+        try:
+            self.db.update_text(event.chat_id, event.id, event.raw_text or "")
+        except Exception:
+            log.exception("failed to log edited message")
+        self.push_event(
+            "edit",
+            event.chat_id,
+            event.id,
+            sender_id=event.sender_id,
+            text=event.raw_text or "",
+            media=api.media_kind(event.message),
+        )
+        try:
+            await self.triggers.handle_event(event)
+        except Exception:
+            log.exception("trigger dispatch failed (edit)")
+
+    async def _on_deleted_message(self, event):
+        """Удаление: чистим лог и пушим событие. Триггеры не дёргаем (текста уже нет)."""
+        chat_id = getattr(event, "chat_id", None)
+        ids = [int(i) for i in (getattr(event, "deleted_ids", None) or [])]
+        if chat_id is None or not ids:
+            return
+        try:
+            self.db.delete_ids(chat_id, ids)
+        except Exception:
+            log.exception("failed to log deleted messages")
+        for mid in ids:
+            self.push_event("delete", chat_id, mid)
 
     async def run(self):
         if not self.client.is_connected():
@@ -195,6 +329,9 @@ class Daemon:
         log.info("authorized as %s (id=%s)", tl_utils.get_display_name(me), me.id)
 
         self.client.add_event_handler(self._on_new_message, events.NewMessage)
+        self.client.add_event_handler(self._on_edited_message, events.MessageEdited)
+        self.client.add_event_handler(self._on_deleted_message, events.MessageDeleted)
+        self._me_cache, self._me_at = me, time.time()
         self.triggers.load_all()
 
         app = api.make_app(self)

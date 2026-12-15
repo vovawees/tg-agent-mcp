@@ -25,7 +25,10 @@ and let any MCP-capable agent (OpenCode, Claude, …) work with your account.
 | 🔍 **OCR** | Tesseract для фото и кадров видео, текст из PDF — без отправки данных наружу |
 | ⚙️ **Автоматизация** | Триггеры на Python по чату/автору/регулярке, `wait_for`, запуск OpenCode из триггера |
 | 🛡 **Архив скрыт** | Архивные чаты не читаются и не триггерят, пока явно не попросишь `include_archived` |
-| 🧰 **30 MCP-инструментов** | Плюс ресурсы `tg://…` и промпты-команды `check_inbox`, `summarize_chat`, `draft_reply` |
+| 🧰 **48 MCP-инструментов** | Плюс ресурсы `tg://…` и промпты-команды `check_inbox`, `summarize_chat`, `draft_reply` |
+| 🔘 **Боты и Mini Apps** | Кнопки сообщений видны агенту (текст, kind, стиль-цвет, data/url) и нажимаются; команды ботов; Mini Apps открываются аутентифицированно (WebView URL + initData) |
+| 📬 **События** | Дайджест непрочитанных (`tg_inbox`) и long-poll новых сообщений (`tg_wait_event`) — без поллинга истории |
+| 🛡 **Guardrails** | `writable_peers` + лимит отправок, audit-лог действий агента, read-only профиль MCP |
 
 ## 👁 Медиа под возможности агента
 
@@ -95,7 +98,7 @@ opencode mcp add tg-agent --global --env TG_AGENT_VISION=auto -- ~/tg-agent/bin/
 ```
 
 Проверка: `opencode mcp list` → `tg-agent connected`. Дальше агент сам увидит
-30 инструментов `tg_*` и подсказки сервера в системном промпте.
+48 инструментов `tg_*` и подсказки сервера в системном промпте.
 
 ### Другие MCP-клиенты
 
@@ -135,6 +138,12 @@ Telegram (ваш аккаунт, MTProto)
 `tg_send_gif` · `tg_send_poll` · `tg_forward` · `tg_react` · `tg_edit_message` ·
 `tg_delete_messages` · `tg_pin_message` · `tg_mark_read` · `tg_typing`
 
+**События и диагностика:** `tg_inbox` · `tg_wait_event` · `tg_audit` · `tg_doctor`
+
+**Боты и Mini Apps:** `tg_click_button` (клик по кнопке: текст/kind/стиль-цвет/data в `tg_message_info`) · `tg_bot_commands` · `tg_bot_info` · `tg_open_webapp` (аутентифицированный URL + initData; UI не рендерится)
+
+**Профили и опросы:** `tg_peer_info` (полная карточка) · `tg_view_profile_photo` · `tg_pinned_messages` · `tg_topics` · `tg_save_draft`/`tg_get_draft` · `tg_export_chat` · `tg_message_reactions` · `tg_vote_poll` · `tg_prune_cache`
+
 **Автоматизация:** `tg_triggers_list` · `tg_triggers_reload` · `tg_script`
 (произвольный Python в демоне — мощно, используй осознанно)
 
@@ -169,6 +178,12 @@ tg aliases                           # короткие имена пиров
 tg log-recent | tg log-search <q>    # локальный SQLite-лог демона
 tg triggers list | tg triggers reload
 tg script -c 'print(await client.get_me())'
+tg buttons <peer> <msg_id>       # кнопки сообщения бота (index/текст/kind/стиль)
+tg click <peer> <msg_id> <index> # нажать кнопку (callback / reply-text / url)
+tg bot-commands <peer> | tg bot-info <peer>   # команды и инфо бота (+menu-button)
+tg webapp --bot @bot --short-name app        # Mini App: URL + initData
+tg inbox | tg wait [--since SEQ] | tg doctor | tg audit
+tg peer-info <peer> | tg photo <peer> | tg export <peer> [--media]
 tg api POST /react '{"peer":"me","msg_id":1,"emoji":"👍"}'   # сырой API
 ```
 
@@ -186,11 +201,13 @@ tg api POST /react '{"peer":"me","msg_id":1,"emoji":"👍"}'   # сырой API
   "password": "",              // 2FA-пароль, если включён
   "port": 8787,                // локальный порт демона
   "token": "…",                // Bearer-токен HTTP API (генерируется сам)
-  "vision": "auto"             // auto | text | image | video (необязательно)
+  "vision": "auto",            // auto | text | image | video (необязательно)
+  "writable_peers": [],        // если непусто: агент пишет только в эти чаты (id/@username/алиас)
+  "send_rate_per_min": 0       // потолок записывающих вызовов в минуту (0 = без лимита)
 }
 ```
 
-Переменные окружения: `TG_AGENT_VISION` (vision-профиль), `TG_AGENT_HOME`
+Переменные окружения: `TG_AGENT_VISION` (vision-профиль), `TG_AGENT_READONLY=1` (только читающие MCP-инструменты), `TG_AGENT_DISABLE_TOOLS=tg_script,tg_delete_*` (fnmatch-фильтр инструментов), `TG_MCP_TOKEN` (Bearer для HTTP-режима), `TG_AGENT_HOME`
 (конфиг), `TG_AGENT_DATA` (данные), `TG_AGENT_PORT` / `TG_AGENT_TOKEN`
 (доступ MCP/CLI к демону), `TG_WHISPER_MODEL` (по умолчанию `base`).
 
@@ -224,11 +241,15 @@ async def work_ai(event, ctx):
 `ctx` даёт: `client` (Telethon), `send/reply/react/send_file/send_sticker/
 typing/download`, `wait_for(...)`, `run_opencode(...)`, `recent_messages/search_log`.
 
+Несколько аккаунтов: по одному MCP-серверу на профиль с разными `TG_AGENT_HOME` / `TG_AGENT_PORT` / `TG_AGENT_SERVER_NAME` в `environment`. HTTP вместо stdio: `bin/tg-mcp --http 127.0.0.1:8788` (`POST /mcp`, `GET /healthz`, auth через `TG_MCP_TOKEN`) — подключается как remote MCP.
+
 ## 🔒 Безопасность
 
 - HTTP API слушает **только** `127.0.0.1`, доступ — Bearer-токен из `config.json` (600).
 - Сессия Telethon (`tg.session`) — полный доступ к аккаунту: права 600, не коммитить.
 - Триггеры и `tg_script` — произвольный код в демоне по замыслу: запускай только свой/проверенный.
+- Записывающие вызовы ограничиваются `writable_peers` + `send_rate_per_min` в конфиге; каждое действие агента пишется в audit-лог (`tg audit`).
+- Команды ботов: TL `bots.getBotCommands` доступен только бот-токену, поэтому `tg_bot_commands` собирает их сканом истории чата, а `tg_bot_info` — из `GetFullUser` (menu-button и описания оттуда).
 - Архивные чаты скрыты из всех инструментов, пока явно не передашь `include_archived` —
   агент случайно не залезет в то, что ты убрал с глаз.
 
@@ -252,6 +273,8 @@ bin/tg-mcp --list-tools                              # все инструмен
 | «Транскрипция недоступна» | Поставь `requirements-whisper.txt` или whisper CLI |
 | OCR не читает русский | Поставь языковой пакет Tesseract (`tesseract-data-rus` / `tesseract-ocr-rus`) |
 | Сессия протухла | `login code` → `login verify <код>` (и обнови при необходимости `tg.session`) |
+| Клик по кнопке: `BotResponseTimeoutError` | Бот не ответил на callback вовремя — это поведение бота; запрос дошёл. Попробуй другую кнопку |
+| `tg_bot_commands` не нашёл команд | Бот не публиковал `/команды` в истории чата; для бот-токена команды доступны через Bot API `getMyCommands` |
 
 ## 📄 Лицензия
 

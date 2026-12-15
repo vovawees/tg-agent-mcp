@@ -38,6 +38,38 @@ class FakeClient:
             }
         if path == "/download":
             return {"path": self.photo_path, "kind": "photo"}
+        if path == "/inbox":
+            return {"dialogs": [{"id": 5, "name": "Chat", "username": "chat",
+                                 "unread_count": 2,
+                                 "recent": [{"id": 9, "date": "2026-01-01T10:00:00+00:00",
+                                             "out": False, "sender_name": "Ann",
+                                             "text": "привет", "media": "photo",
+                                             "media_meta": {"kind": "photo"}}]}],
+                    "count": 1}
+        if path == "/events":
+            return {"events": [{"seq": 7, "type": "new", "peer_id": 5, "msg_id": 9,
+                                "sender_id": 5, "text": "привет",
+                                "media": None}], "seq": 7}
+        if path == "/doctor":
+            return {"ok": True}
+        if path == "/audit":
+            return [{"id": 1, "tool": "/send"}]
+        if path == "/history":
+            return [{"id": 3, "date": "2026-01-01T10:00:00+00:00", "out": True,
+                     "sender_name": "Me", "text": "hi there", "media": None,
+                     "media_meta": None}]
+        if path == "/export":
+            return {"path": "/tmp/export.md", "count": 3, "media_downloaded": 0}
+        if path == "/bot_commands":
+            return {"commands": [{"command": "start", "description": "Старт"}], "count": 1}
+        if path == "/bot_info":
+            return {"name": "Bot", "description": "", "commands": [],
+                    "menu_button": {"type": "BotMenuButtonWebApp", "text": "App",
+                                    "url": "https://example.com/app"}}
+        if path == "/profile_photo":
+            return {"path": self.photo_path, "peer": {"id": 1}}
+        if path == "/reactions":
+            return {"counts": [{"emoji": "👍", "count": 2}], "who": []}
         return {"ok": True}
 
     def post(self, path, body=None, timeout=180):
@@ -263,6 +295,264 @@ class TestMediaAdapt(unittest.TestCase):
         for t in TOOLS:
             self.assertTrue(callable(t["handler"]), t["name"])
 
+
+
+class TestCompactAndNewTools(unittest.TestCase):
+    def setUp(self):
+        self.fake = FakeClient()
+        self.srv = Server(self.fake)
+
+    def call(self, name, args=None):
+        return rpc(self.srv, "tools/call", {"name": name, "arguments": args or {}})["result"]
+
+    def test_history_compact_default_json_structured(self):
+        r = self.call("tg_history", {"peer": "me"})
+        text = r["content"][0]["text"]
+        self.assertIn("[3]", text)
+        self.assertIn("hi there", text)
+        self.assertNotIn("{", text)  # compact, не JSON
+        self.assertEqual(r["structuredContent"]["messages"][0]["id"], 3)
+
+    def test_history_json_format_and_thread_passthrough(self):
+        r = self.call("tg_history", {"peer": "me", "thread_id": 42, "format": "json"})
+        self.assertIn("\"id\": 3", r["content"][0]["text"])
+        params = self.fake.calls[-1][2]
+        self.assertEqual(params["thread_id"], 42)
+
+    def test_inbox_compact(self):
+        r = self.call("tg_inbox", {})
+        self.assertIn("== Chat", r["content"][0]["text"])
+        self.assertIn("[photo]", r["content"][0]["text"])
+        self.assertEqual(r["structuredContent"]["count"], 1)
+
+    def test_wait_event(self):
+        r = self.call("tg_wait_event", {"since": 6, "timeout": 1})
+        self.assertIn("[7] new", r["content"][0]["text"])
+        self.assertEqual(r["structuredContent"]["seq"], 7)
+
+    def test_send_text_schedule_and_thread_passthrough(self):
+        self.call("tg_send_text", {"peer": "me", "text": "later",
+                                   "schedule_in_seconds": 3600, "thread_id": 9})
+        body = self.fake.calls[-1][2]
+        self.assertEqual(body["schedule_in_seconds"], 3600)
+        self.assertEqual(body["thread_id"], 9)
+
+    def test_search_filters_passthrough(self):
+        self.call("tg_search", {"q": "x", "media": "photos", "from_user": "@ann",
+                                "min_date": "2026-01-01"})
+        params = self.fake.calls[-1][2]
+        self.assertEqual(params["media"], "photos")
+        self.assertEqual(params["from_user"], "@ann")
+        self.assertEqual(params["min_date"], "2026-01-01")
+
+    def test_export_and_doctor_and_audit(self):
+        r = self.call("tg_export_chat", {"peer": "me", "limit": 10})
+        self.assertEqual(r["structuredContent"]["count"], 3)
+        r = self.call("tg_doctor", {})
+        self.assertIn("static", r["structuredContent"])
+        r = self.call("tg_audit", {})
+        self.assertEqual(r["structuredContent"]["audit"][0]["tool"], "/send")
+
+    def test_readonly_profile_hides_writes(self):
+        srv = Server(FakeClient(), readonly=True)
+        names = [t["name"] for t in rpc(srv, "tools/list")["result"]["tools"]]
+        self.assertIn("tg_me", names)
+        self.assertNotIn("tg_send_text", names)
+        self.assertNotIn("tg_delete_messages", names)
+        r = rpc(srv, "tools/call", {"name": "tg_send_text",
+                                    "arguments": {"peer": "me", "text": "x"}})["result"]
+        self.assertTrue(r["isError"])
+        self.assertIn("disabled by profile", r["content"][0]["text"])
+
+    def test_disable_patterns_and_server_name(self):
+        srv = Server(FakeClient(), disable_patterns=["tg_delete_*", "tg_script"],
+                     server_name="tg-work")
+        names = [t["name"] for t in rpc(srv, "tools/list")["result"]["tools"]]
+        self.assertNotIn("tg_delete_messages", names)
+        self.assertNotIn("tg_script", names)
+        self.assertIn("tg_send_text", names)
+        init = rpc(srv, "initialize", {"protocolVersion": "2025-06-18"})
+        self.assertEqual(init["result"]["serverInfo"]["name"], "tg-work")
+
+    def test_session_id_from_meta_reaches_client(self):
+        fake = FakeClient()
+        srv = Server(fake)
+        rpc(srv, "tools/call", {"name": "tg_me", "arguments": {},
+                                "_meta": {"ai.opencode/sessionID": "ses_123"}})
+        self.assertEqual(fake.session_id, "ses_123")
+
+
+class TestDoctorAndPrune(unittest.TestCase):
+    def test_doctor_static_shape(self):
+        from tg_agent import doctor
+
+        d = doctor.collect_static(cfg={})
+        for k in ("python", "extractors", "session", "vision", "hints", "version"):
+            self.assertIn(k, d)
+
+    def test_prune_adapted_removes_oldest(self):
+        with tempfile.TemporaryDirectory() as td:
+            import time as _time
+
+            base = Path(td) / "adapted"
+            media_dir = Path(td)
+            for i, size in enumerate((600, 600)):
+                d = base / f"old{i}"
+                d.mkdir(parents=True)
+                (d / "f.bin").write_bytes(b"x" * size)
+                os.utime(d, (_time.time() - 1000 + i, _time.time() - 1000 + i))
+            with mock.patch.object(media_adapt.config, "MEDIA_DIR", media_dir):
+                res = media_adapt.prune_adapted(max_bytes=700)
+            self.assertEqual(res["removed_dirs"], 1)
+            self.assertTrue((base / "old1").exists())
+
+
+class TestTriggerMatching(unittest.TestCase):
+    def test_media_kind_filter_and_cooldown_fields(self):
+        from tg_agent.triggers import Trigger
+
+        t = Trigger(func=None, name="x", chat=None, from_user=None, pattern=None,
+                    incoming=True, media_kinds={"photo"}, cooldown=30)
+        self.assertTrue(t.matches(set(), set(), "", False, media_kind="photo"))
+        self.assertFalse(t.matches(set(), set(), "", False, media_kind="voice"))
+        self.assertFalse(t.matches(set(), set(), "", False, media_kind=None))
+
+
+class TestDBExtras(unittest.TestCase):
+    def test_audit_and_update_delete_and_fts(self):
+        from tg_agent.db import MessageDB
+
+        with tempfile.TemporaryDirectory() as td:
+            db = MessageDB(Path(td) / "t.db")
+            db.insert(peer_id=1, msg_id=1, text="hello world from fts",
+                      media_type="photo", out=False)
+            db.audit_insert(session_id="ses_1", tool="/send", peer="me", status=200)
+            rows = db.search("world from")
+            self.assertEqual(len(rows), 1, f"fts search failed: {rows}")
+            self.assertTrue(db.update_text(1, 1, "edited text here"))
+            self.assertEqual(db.search("edited")[0]["msg_id"], 1)
+            self.assertEqual(db.search("hello world"), [])
+            db.delete_ids(1, [1])
+            self.assertEqual(db.search("edited"), [])
+            aud = db.audit_recent(5)
+            self.assertEqual(aud[0]["session_id"], "ses_1")
+            db.close()
+
+
+class TestButtonsMeta(unittest.TestCase):
+    def _msg_with_buttons(self):
+        from telethon.tl.types import (
+            InlineButtonTypeCallback,
+            InlineButtonTypeDisabled,
+            InlineButtonTypeUrl,
+            InlineButtonTypeWebView,
+            KeyboardButtonStyle,
+            KeyboardInlineButton,
+            KeyboardInlineButtonRow,
+            ReplyInlineMarkup,
+        )
+
+        class M:
+            pass
+
+        m = M()
+        m.reply_markup = ReplyInlineMarkup(rows=[
+            KeyboardInlineButtonRow(buttons=[
+                KeyboardInlineButton(
+                    text="Оплатить",
+                    type=InlineButtonTypeCallback(data=b"pay:42"),
+                    style=KeyboardButtonStyle(bg_primary=True),
+                ),
+                KeyboardInlineButton(
+                    text="Сайт", type=InlineButtonTypeUrl(url="https://example.com")
+                ),
+            ]),
+            KeyboardInlineButtonRow(buttons=[
+                KeyboardInlineButton(
+                    text="Играть", type=InlineButtonTypeWebView(url="https://t.me/bot/app")
+                ),
+                KeyboardInlineButton(text="Скоро", type=InlineButtonTypeDisabled()),
+            ]),
+        ])
+        return m
+
+    def test_buttons_meta_kinds_styles_data(self):
+        import base64
+
+        from tg_agent.api import buttons_meta
+
+        btns = buttons_meta(self._msg_with_buttons())
+        self.assertEqual(len(btns), 4)
+        self.assertEqual(btns[0]["kind"], "callback")
+        self.assertEqual(btns[0]["style"], "primary")
+        self.assertEqual(base64.b64decode(btns[0]["data_b64"]), b"pay:42")
+        self.assertEqual(btns[0]["data"], "pay:42")
+        self.assertEqual((btns[0]["row"], btns[0]["col"]), (0, 0))
+        self.assertEqual(btns[1]["kind"], "url")
+        self.assertEqual(btns[2]["kind"], "webview")
+        self.assertEqual(btns[3]["kind"], "disabled")
+        self.assertEqual(btns[3]["index"], 3)
+
+    def test_find_button_strategies(self):
+        from tg_agent.api import buttons_meta, find_button
+
+        btns = buttons_meta(self._msg_with_buttons())
+        self.assertEqual(find_button(btns, index=2)["text"], "Играть")
+        self.assertEqual(find_button(btns, row=1, col=0)["text"], "Играть")
+        self.assertEqual(find_button(btns, text="Сайт")["index"], 1)
+        self.assertIsNone(find_button(btns, index=99))
+        self.assertIsNone(find_button(btns, text="нет такой"))
+
+    def test_msg_brief_includes_buttons(self):
+        from tg_agent.api import msg_brief
+
+        m = self._msg_with_buttons()
+        m.id, m.chat_id, m.date, m.sender_id = 7, 5, None, 5
+        m.out, m.message, m.media, m.views = False, "hi", None, None
+        m.reply_to, m.grouped_id, m.sender = None, None, None
+        brief = msg_brief(m)
+        self.assertEqual(len(brief["buttons"]), 4)
+
+
+class TestNewToolPassthrough(unittest.TestCase):
+    def setUp(self):
+        self.fake = FakeClient()
+        self.srv = Server(self.fake)
+
+    def call(self, name, args=None):
+        return rpc(self.srv, "tools/call", {"name": name, "arguments": args or {}})["result"]
+
+    def test_click_button_passthrough(self):
+        self.call("tg_click_button", {"peer": "@bot", "msg_id": 5, "index": 2})
+        method, path, body = self.fake.calls[-1]
+        self.assertEqual((method, path), ("POST", "/click_button"))
+        self.assertEqual(body["index"], 2)
+
+    def test_bot_commands_and_info(self):
+        r = self.call("tg_bot_commands", {"peer": "@bot"})
+        self.assertEqual(r["structuredContent"]["commands"][0]["command"], "start")
+        r = self.call("tg_bot_info", {"peer": "@bot"})
+        self.assertEqual(r["structuredContent"]["menu_button"]["type"],
+                         "BotMenuButtonWebApp")
+
+    def test_open_webapp_passthrough(self):
+        self.call("tg_open_webapp", {"bot": "@bot", "short_name": "app"})
+        method, path, body = self.fake.calls[-1]
+        self.assertEqual(path, "/webapp_open")
+        self.assertEqual(body["short_name"], "app")
+
+    def test_vote_and_reactions_passthrough(self):
+        self.call("tg_vote_poll", {"peer": "me", "msg_id": 3, "option": 1})
+        self.assertEqual(self.fake.calls[-1][2]["option"], 1)
+        r = self.call("tg_message_reactions", {"peer": "me", "msg_id": 3})
+        self.assertEqual(r["structuredContent"]["counts"][0]["emoji"], "👍")
+
+    def test_tools_count_grew(self):
+        names = [t["name"] for t in TOOLS]
+        self.assertGreaterEqual(len(names), 48)
+        for must in ("tg_click_button", "tg_open_webapp", "tg_bot_commands",
+                     "tg_view_profile_photo", "tg_inbox", "tg_wait_event", "tg_doctor"):
+            self.assertIn(must, names)
 
 if __name__ == "__main__":
     unittest.main()

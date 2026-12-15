@@ -15,7 +15,7 @@ import importlib.util
 import logging
 import re
 import sys
-import time
+import time  # noqa: F401  (time.monotonic в engine; time также нужен dataclass-ам ниже)
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -23,11 +23,35 @@ from . import config
 
 log = logging.getLogger("tg-agent.triggers")
 
+
+def _opencode_default_model() -> str:
+    """Дефолтная модель из opencode.json — триггеры не отстают от смены дефолта вручную."""
+    import json as _json
+
+    try:
+        cfg = _json.loads(
+            (Path.home() / ".config" / "opencode" / "opencode.json").read_text()
+        )
+        if cfg.get("model"):
+            return cfg["model"]
+    except Exception:
+        pass
+    return "nvidia/thinkingmachines/inkling-2-small"
+
+
 _TRIGGERS: list["Trigger"] = []
 
 
 def trigger(
-    func=None, *, chat=None, from_user=None, pattern=None, incoming=True, name=None
+    func=None,
+    *,
+    chat=None,
+    from_user=None,
+    pattern=None,
+    incoming=True,
+    name=None,
+    media_kind=None,
+    cooldown=0,
 ):
     """Регистрирует функцию-обработчик.
 
@@ -35,9 +59,15 @@ def trigger(
     from_user  — id (str/int), username с/без @, или None (все авторы)
     pattern    — regex по тексту сообщения (search, case-insensitive)
     incoming   — только входящие (по умолчанию True)
+    media_kind — kind медиа сообщения: строка или список
+                 (photo/video/voice/audio/document/gif/sticker/...), None = любое
+    cooldown   — мин. секунд между срабатываниями в одном чате (0 = без паузы)
     """
 
     def deco(fn):
+        kinds = None
+        if media_kind:
+            kinds = {media_kind} if isinstance(media_kind, str) else set(media_kind)
         _TRIGGERS.append(
             Trigger(
                 func=fn,
@@ -46,6 +76,8 @@ def trigger(
                 from_user=_norm(from_user),
                 pattern=re.compile(pattern, re.IGNORECASE | re.S) if pattern else None,
                 incoming=incoming,
+                media_kinds=kinds,
+                cooldown=float(cooldown or 0),
             )
         )
         return fn
@@ -68,8 +100,10 @@ class Trigger:
     pattern: re.Pattern | None
     incoming: bool
     module: str = ""
+    media_kinds: set | None = None
+    cooldown: float = 0.0
 
-    def matches(self, chat_keys, sender_keys, text, outgoing):
+    def matches(self, chat_keys, sender_keys, text, outgoing, media_kind=None):
         if self.incoming and outgoing:
             return False
         if self.chat is not None and self.chat not in chat_keys:
@@ -77,6 +111,8 @@ class Trigger:
         if self.from_user is not None and self.from_user not in sender_keys:
             return False
         if self.pattern is not None and not self.pattern.search(text or ""):
+            return False
+        if self.media_kinds is not None and media_kind not in self.media_kinds:
             return False
         return True
 
@@ -169,10 +205,16 @@ class TriggerContext:
         prompt,
         timeout=1800,
         cwd=None,
-        model="nvidia/thinkingmachines/inkling-2-small",
+        model=None,
         retries=1,
     ):
-        """Запустить headless OpenCode; вернуть текст ответа (без служебного шума)."""
+        """Запустить headless OpenCode; вернуть текст ответа (без служебного шума).
+
+        model=None → поле "model" из ~/.config/opencode/opencode.json,
+        fallback — inkling-2-small (если конфиг не читается).
+        """
+        if not model:
+            model = _opencode_default_model()
         import json as _json
         import re as _re
         import shutil
@@ -240,6 +282,8 @@ class TriggerEngine:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.triggers: list[Trigger] = []
         self._mtimes: dict[Path, float] = {}
+        self._last_fired: dict[tuple, float] = {}
+        self._semaphore: asyncio.Semaphore | None = None
 
     def load_all(self):
         global _TRIGGERS
@@ -284,25 +328,46 @@ class TriggerEngine:
             log.exception("trigger reload failed")
         outgoing = bool(getattr(event.message, "out", False))
         text = event.raw_text or ""
+        try:
+            from .api import media_kind as _mk
+
+            mk = _mk(event.message)
+        except Exception:
+            mk = None
         chat_keys = await self.daemon.peer_keys(event.chat_id)
         sender_keys = await self.daemon.peer_keys(event.sender_id)
+        now = time.monotonic()
         for t in self.triggers:
-            if t.matches(chat_keys, sender_keys, text, outgoing):
-                ctx = TriggerContext(self.daemon, event)
-                log.info(
-                    "trigger %s fired (chat=%s sender=%s)",
-                    t.name,
-                    event.chat_id,
-                    event.sender_id,
-                )
-                asyncio.create_task(self._run_safe(t, event, ctx))
+            if not t.matches(chat_keys, sender_keys, text, outgoing, media_kind=mk):
+                continue
+            if t.cooldown > 0:
+                key = (t.name, event.chat_id)
+                if now - self._last_fired.get(key, 0.0) < t.cooldown:
+                    log.info(
+                        "trigger %s skipped (cooldown %.0fs, chat=%s)",
+                        t.name,
+                        t.cooldown,
+                        event.chat_id,
+                    )
+                    continue
+                self._last_fired[key] = now
+            ctx = TriggerContext(self.daemon, event)
+            log.info(
+                "trigger %s fired (chat=%s sender=%s)",
+                t.name,
+                event.chat_id,
+                event.sender_id,
+            )
+            asyncio.create_task(self._run_safe(t, event, ctx))
 
-    @staticmethod
-    async def _run_safe(t: Trigger, event, ctx: TriggerContext):
-        try:
-            await t.func(event, ctx)
-        except Exception:
-            log.exception("trigger %s failed", t.name)
+    async def _run_safe(self, t: Trigger, event, ctx: TriggerContext):
+        if self._semaphore is None:
+            self._semaphore = asyncio.Semaphore(4)
+        async with self._semaphore:
+            try:
+                await t.func(event, ctx)
+            except Exception:
+                log.exception("trigger %s failed", t.name)
 
     def list_triggers(self):
         return [
@@ -312,6 +377,8 @@ class TriggerEngine:
                 "chat": t.chat,
                 "from_user": t.from_user,
                 "pattern": t.pattern.pattern if t.pattern else None,
+                "media_kinds": sorted(t.media_kinds) if t.media_kinds else None,
+                "cooldown": t.cooldown or None,
             }
             for t in self.triggers
         ]

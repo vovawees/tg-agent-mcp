@@ -107,6 +107,46 @@ def available_extractors() -> dict:
     }
 
 
+def adapted_cache_bytes() -> int:
+    base = config.MEDIA_DIR / "adapted"
+    if not base.exists():
+        return 0
+    total = 0
+    for p in base.rglob("*"):
+        if p.is_file():
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def prune_adapted(max_bytes: int = 512 * 1024 * 1024) -> dict:
+    """Удаляет старейшие adapted-подкаталоги, пока кэш не уложится в max_bytes."""
+    base = config.MEDIA_DIR / "adapted"
+    removed, freed = 0, 0
+    if not base.exists():
+        return {"removed_dirs": 0, "freed_bytes": 0, "remaining_bytes": 0}
+    dirs = sorted(
+        (d for d in base.iterdir() if d.is_dir()),
+        key=lambda d: d.stat().st_mtime,
+    )
+    total = adapted_cache_bytes()
+    for d in dirs:
+        if total <= max_bytes:
+            break
+        size = sum(p.stat().st_size for p in d.rglob("*") if p.is_file())
+        shutil.rmtree(d, ignore_errors=True)
+        removed += 1
+        freed += size
+        total -= size
+    return {
+        "removed_dirs": removed,
+        "freed_bytes": freed,
+        "remaining_bytes": max(total, 0),
+    }
+
+
 def _run(cmd, timeout=300):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 

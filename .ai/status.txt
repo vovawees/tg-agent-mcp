@@ -1,4 +1,4 @@
-tg-agent v0.2.0 (2026-12-15)
+tg-agent v0.3.0 (2026-12-15)
 ============================
 
 Архитектура:
@@ -27,3 +27,14 @@ Vision-профили (приоритет: per-call vision > env TG_AGENT_VISION
 - tg_send_poll собран из TL (Poll/PollAnswer/InputMediaPoll/SendMediaRequest) — в Telethon нет send_poll хелпера.
 - Диск ограничен: тяжёлые зависимости (faster-whisper+модель) НЕ установлены, транскрипция честно недоступна до pip install -r requirements-whisper.txt.
 - OCR сейчас только eng (нет tesseract-data-rus).
+
+v0.3.0 (2026-12-15, второй проход):
+- MCP 48 инструментов (+tg_inbox, tg_wait_event, tg_audit, tg_doctor, tg_peer_info(full), tg_pinned_messages, tg_topics, tg_save_draft, tg_get_draft, tg_export_chat, tg_prune_cache, tg_click_button, tg_bot_commands, tg_bot_info, tg_open_webapp, tg_view_profile_photo, tg_message_reactions, tg_vote_poll). Compact-формат history/dialogs/search по умолчанию (format=compact|json, structuredContent полный).
+- Фильтры MCP: TG_AGENT_READONLY, TG_AGENT_DISABLE_TOOLS (fnmatch), TG_AGENT_SERVER_NAME (мульти-аккаунт), HTTP-транспорт --http HOST:PORT (TG_MCP_TOKEN). sessionID из _meta -> X-Agent-Session -> audit в демоне.
+- Демон: events-буфер + /events long-poll, MessageEdited (лог+триггеры) / MessageDeleted (лог), get_me_cached, FloodWait retry, writable_peers + send_rate_per_min guardrails, audit middleware, /doctor /inbox /peer_info(full) /profile_photo /pinned /topics /draft /export /reactions /poll_vote /click_button /bot_commands(history-scan fallback, TL bot-only) /bot_info(GetFullUser fallback) /webapp_open (RequestWebView/App, initData parse).
+- Кнопки: buttons_meta в msg_brief (index/row/col/text/kind/style danger-success-primary/data_b64/url/query/user_id/copy_text), find_button, клик callback=GetBotCallbackAnswer, reply-keyboard=send text, url/webview=action.
+- DB: FTS5 messages_fts + триггеры, audit таблица, media_type теперь api.media_kind.
+- Триггеры: модель из opencode.json (не хардкод), media_kind= фильтр, cooldown=, семафор 4 параллельных.
+- tg_agent/doctor.py + media_adapt.prune_adapted/adapted_cache_bytes.
+- Плагин tg-opencode: typing-индикатор (sendChatAction 4с), альбомы debounce 1.2с одним промптом, generic отказ.
+- Живые проверки: smoke 21/21 (tests/live_smoke.py в репо), кнопки/команды/info/webapp/профиль на настоящих ботах; callback-клик доходит до бота (бот может не ответить вовремя = BotResponseTimeoutError честно наружу).

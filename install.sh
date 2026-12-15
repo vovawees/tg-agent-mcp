@@ -17,6 +17,10 @@ done
 log "venv + зависимости"
 [ -x .venv/bin/python ] || python3 -m venv .venv
 .venv/bin/pip install -q -r requirements.txt
+if [ "${1:-}" = "--with-whisper" ]; then
+  log "faster-whisper (транскрипция для text-агентов, модель скачается при первом использовании)"
+  .venv/bin/pip install -q -r requirements-whisper.txt || warn "faster-whisper не встал — поставь позже: .venv/bin/pip install -r requirements-whisper.txt"
+fi
 
 log "Симлинки в ~/.local/bin"
 mkdir -p "$HOME/.local/bin"
