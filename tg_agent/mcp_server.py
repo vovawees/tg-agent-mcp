@@ -21,6 +21,9 @@ Vision-профиль агента (text|image|video) задаётся:
 
 import argparse
 import fnmatch
+import shutil
+import subprocess
+import time
 import json
 import os
 import sys
@@ -277,6 +280,12 @@ def t_capabilities(client, args):
             "profiles": list(media_adapt.PROFILES),
         },
         "extractors": media_adapt.available_extractors(),
+        "session": _embed_decision(client),
+        "embed_images": {
+            "enabled": _embed_images_enabled(),
+            "note": "image-блоки в tool-result выключены по умолчанию (риск отравления сессии "
+                    "у провайдеров без vision); включается env TG_AGENT_EMBED_IMAGES=1",
+        },
         "daemon": "checking…",
     }
     try:
@@ -433,6 +442,7 @@ def t_view_media(client, args):
     path = dl.get("path")
     if not path:
         raise ToolError(f"download failed: {dl}")
+    decision = _embed_decision(client)
     max_bytes = None
     if args.get("max_image_mb"):
         max_bytes = int(float(args["max_image_mb"]) * 1024 * 1024)
@@ -445,6 +455,8 @@ def t_view_media(client, args):
         transcribe_audio=args.get("transcribe", True),
         ocr=args.get("ocr", True),
         image_max_bytes=max_bytes,
+        embed_images=decision["embed"],
+        no_read=decision["bad_provider"],
     )
     header = (
         f"[tg_view_media peer={peer} msg={msg_id} kind={kind} "
@@ -460,6 +472,8 @@ def t_view_media(client, args):
             "path": path,
             "kind": kind,
             "vision": profile,
+            "embed_images": decision["embed"],
+            "embed_decision": decision,
             "artifacts": artifacts,
             "media": meta,
             "caption": msg.get("text", ""),
@@ -941,8 +955,10 @@ def t_view_profile_photo(client, args):
     peer = args["peer"]
     dl = client.get("/profile_photo", {"peer": peer}, timeout=300)
     profile, source = media_adapt.resolve_profile(args.get("vision"), read_cfg())
+    decision = _embed_decision(client)
     content, artifacts = media_adapt.adapt(
-        dl["path"], "photo", meta={"kind": "photo"}, vision=profile
+        dl["path"], "photo", meta={"kind": "photo"}, vision=profile,
+        embed_images=decision["embed"], no_read=decision["bad_provider"],
     )
     header = f"[tg_view_profile_photo peer={peer} vision={profile} ({source})]\n"
     if content and content[0].get("type") == "text":
@@ -1960,7 +1976,11 @@ def instructions_text() -> str:
         "Последовательности действий с ботами делай ОДНИМ tg_script с top-level await и driver "
         "(send_and_wait/click_and_wait/wait_reply, паузы уже внутри), а не десятками отдельных "
         "вызовов и shell-поллингом sleep/cat. Контекст о людях/ботах/чатах сохраняй заметками tg_note_add. "
-        "Image-блоки отдаются в бюджете (≤0.4MB фото, ≤0.25MB кадр; TG_IMAGE_MAX_BYTES/max_image_mb); auto-профиль = text без картинок. "
+        "Image-блоки НЕ встраиваются по умолчанию (embed_images=off): отдаётся локальный путь — "
+        "открывай его инструментом read (OpenCode прикрепит фото только если модель поддерживает vision); "
+        "auto-профиль = text без картинок. Включение embed: env TG_AGENT_EMBED_IMAGES=1 — только для "
+        "провайдеров с поддержкой image в tool-result, иначе сессия умирает навсегда (как qwen/NVIDIA); "
+        "для провайдеров из denylist (nvidia) сервер отключает embed сам и запрещает read картинки. "
         "если хост завис на картинке — повтори вызов с vision=text."
         + (
             " ВНИМАНИЕ: этот сервер в read-only/урезанном профиле "
@@ -2080,6 +2100,60 @@ def _normalize_args(args):
 def _missing_required(tool, args):
     required = tool["inputSchema"].get("required") or []
     return [k for k in required if args.get(k) is None or args.get(k) == ""]
+
+
+_BAD_IMAGE_PROVIDERS = {"nvidia"}  # image в tool-result абортит шаг и отравляет сессию
+_session_model_cache: dict = {}
+
+
+def _parse_session_model(payload):
+    """(providerID, model_id) из ответа GET /api/session/{id} -> {"data": {"model": {...}}}."""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    model = (data or {}).get("model") or {}
+    if not isinstance(model, dict):
+        return None, None
+    return model.get("providerID"), model.get("id")
+
+
+def _session_provider(session_id):
+    """Модель сессии через локальный OpenCode API (кэш 120с). None при любой ошибке."""
+    if not session_id:
+        return None, None
+    now = time.time()
+    hit = _session_model_cache.get(session_id)
+    if hit and now - hit[2] < 120:
+        return hit[0], hit[1]
+    result = (None, None)
+    exe = shutil.which("opencode") or str(Path.home() / ".opencode" / "bin" / "opencode")
+    try:
+        r = subprocess.run([exe, "api", "get", f"/api/session/{session_id}"],
+                           capture_output=True, text=True, timeout=10)
+        if r.returncode == 0 and r.stdout:
+            result = _parse_session_model(json.loads(r.stdout))
+    except Exception:
+        result = (None, None)
+    _session_model_cache[session_id] = (result[0], result[1], now)
+    return result
+
+
+def _embed_decision(client):
+    """Embed image-блоков разрешён только при env=1 И провайдер не в denylist."""
+    provider, model_id = _session_provider(getattr(client, "session_id", None))
+    bad = provider in _BAD_IMAGE_PROVIDERS if provider else False
+    return {
+        "embed": bool(_embed_images_enabled() and not bad),
+        "bad_provider": bad,
+        "provider": provider,
+        "model": model_id,
+        "env_on": _embed_images_enabled(),
+    }
+
+
+def _embed_images_enabled():
+    """Встраивать ли image-блоки в tool-result. Дефолт ВЫКЛ: провайдеры без vision
+    в tool-сообщениях (NVIDIA/qwen) абортят шаг, и картинка в истории отравляет
+    сессию навсегда. Включается env TG_AGENT_EMBED_IMAGES=1 осознанно."""
+    return _env_truthy("TG_AGENT_EMBED_IMAGES")
 
 
 def _env_truthy(name):

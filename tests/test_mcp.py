@@ -975,5 +975,92 @@ class TestImageBudgets(unittest.TestCase):
             with self.assertRaises(media_adapt.TranscribeUnavailable):
                 media_adapt.transcribe(wav, model="base")
 
+
+class TestEmbedImagesOff(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.m = mock.patch.object(media_adapt.config, "MEDIA_DIR",
+                                   Path(self.tmp.name) / "media")
+        self.m.start()
+        (Path(self.tmp.name) / "media").mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        self.m.stop()
+        self.tmp.cleanup()
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "no ffmpeg")
+    def _photo(self):
+        pth = Path(self.tmp.name) / "pic.png"
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                        "-i", "color=c=blue:size=800x600:duration=0.1",
+                        "-frames:v", "1", str(pth)], check=True)
+        return pth
+
+    def test_embed_off_no_image_blocks_but_path(self):
+        content, artifacts = media_adapt.adapt(
+            self._photo(), "photo", vision="image", ocr=False, embed_images=False)
+        self.assertTrue(all(b["type"] == "text" for b in content))
+        text = content[0]["text"]
+        self.assertIn("embed_images=off", text)
+        self.assertTrue(any(a.endswith(".jpg") for a in artifacts))
+
+    def test_embed_on_image_block_present(self):
+        content, _ = media_adapt.adapt(
+            self._photo(), "photo", vision="image", ocr=False, embed_images=True)
+        self.assertTrue(any(b["type"] == "image" for b in content))
+
+    def test_embed_off_video_frames_are_paths(self):
+        v = Path(self.tmp.name) / "clip.mp4"
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                        "-i", "testsrc=size=320x240:rate=10:duration=2",
+                        "-pix_fmt", "yuv420p", str(v)], check=True)
+        content, _ = media_adapt.adapt(v, "video", vision="image",
+                                       transcribe_audio=False, ocr=False,
+                                       embed_images=False)
+        self.assertTrue(all(b["type"] == "text" for b in content))
+        self.assertIn("embed_images=off", content[0]["text"])
+
+
+class TestEmbedDecision(unittest.TestCase):
+    def _client(self, sid="ses_x"):
+        c = FakeClient()
+        c.session_id = sid
+        return c
+
+    def test_parse_session_model(self):
+        from tg_agent.mcp_server import _parse_session_model
+
+        payload = {"data": {"model": {"id": "qwen/qwen4-35b-a3b", "providerID": "nvidia"}}}
+        self.assertEqual(_parse_session_model(payload), ("nvidia", "qwen/qwen4-35b-a3b"))
+        self.assertEqual(_parse_session_model({}), (None, None))
+        self.assertEqual(_parse_session_model(None), (None, None))
+
+    def test_nvidia_provider_blocks_embed_even_with_env(self):
+        from tg_agent import mcp_server
+
+        with mock.patch.object(mcp_server, "_session_provider",
+                               return_value=("nvidia", "qwen/qwen4-35b-a3b")),              mock.patch.dict(os.environ, {"TG_AGENT_EMBED_IMAGES": "1"}):
+            d = mcp_server._embed_decision(self._client())
+        self.assertFalse(d["embed"])
+        self.assertTrue(d["bad_provider"])
+        self.assertEqual(d["provider"], "nvidia")
+
+    def test_arena_provider_embed_env_on(self):
+        from tg_agent import mcp_server
+
+        with mock.patch.object(mcp_server, "_session_provider",
+                               return_value=("arena", "coding-router-preview")),              mock.patch.dict(os.environ, {"TG_AGENT_EMBED_IMAGES": "1"}):
+            d = mcp_server._embed_decision(self._client("ses_y"))
+        self.assertTrue(d["embed"])
+
+    def test_no_env_no_embed(self):
+        from tg_agent import mcp_server
+
+        with mock.patch.object(mcp_server, "_session_provider",
+                               return_value=("arena", "x")),              mock.patch.dict(os.environ, {}, clear=True):
+            os.environ.pop("TG_AGENT_EMBED_IMAGES", None)
+            d = mcp_server._embed_decision(self._client("ses_z"))
+        self.assertFalse(d["embed"])
+
 if __name__ == "__main__":
     unittest.main()

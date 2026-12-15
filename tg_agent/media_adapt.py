@@ -528,6 +528,8 @@ def adapt(
     image_max_bytes=None,
     image_max_dim=None,
     ocr_timeout=None,
+    embed_images=True,
+    no_read=False,
 ):
     """Скачанный файл -> (content-блоки MCP, текстовый summary, артефакты).
 
@@ -587,6 +589,35 @@ def adapt(
                     "text": f"{summary_head}\nOCR: {text or '(текст не распознан)'}\nfile: {src}",
                 }
             )
+        elif not embed_images:
+            # Безопасный путь: НЕ встраиваем image в tool-result (у провайдеров без
+            # vision в tool-сообщениях это отравляет сессию навсегда). Отдаём путь:
+            # агент откроет его нативным read — OpenCode сам прикрепит картинку
+            # только если модель её поддерживает.
+            img = None
+            try:
+                img = make_image_version(src, max_dim=img_dim, target_bytes=img_target)
+                artifacts.append(str(img))
+            except Exception:
+                pass
+            text = try_ocr(img or src) if ocr else ""
+            shown = img or src
+            if no_read:
+                hint = (
+                    f"\nimage не вложена: провайдер не поддерживает image в tool-result. "
+                    f"НЕ открывай read — это убьёт сессию. Локальный файл (для человека): {shown}"
+                )
+            else:
+                hint = f"\nimage не вложена (embed_images=off): открой локальный файл инструментом read: {shown}"
+            content.append(
+                {
+                    "type": "text",
+                    "text": summary_head
+                    + f"\nOCR: {text or '(нет текста)'}"
+                    + hint
+                    + f"\nоригинал: {src}",
+                }
+            )
         else:
             img = None
             try:
@@ -634,6 +665,20 @@ def adapt(
                 parts.append(f"frame @{ts}s OCR: {t[:500] or '(нет текста)'}")
             parts.append(f"file: {src}")
             content.append({"type": "text", "text": "\n".join(parts)})
+        elif vision == "image" and not embed_images:
+            frame_lines = "\n".join(f"frame @{ts}s: {fp}" for ts, fp in frames_list)
+            content.append(
+                {
+                    "type": "text",
+                    "text": summary_head
+                    + (f"\nTRANSCRIPT: {transcript}" if transcript else "")
+                    + (
+                        f"\nКадры видео локально (НЕ открывай read — провайдер без image в tool-result):\n{frame_lines}\nфайл: {src}"
+                        if no_read
+                        else f"\nКадры видео (embed_images=off, открой read при поддержке vision):\n{frame_lines}\nфайл: {src}"
+                    ),
+                }
+            )
         elif vision == "image":
             content.append(
                 {
@@ -658,7 +703,14 @@ def adapt(
             if len(frames_list) > 1:
                 txt += f"\nДополнительно извлечено кадров: {len(frames_list)} в {frames_list[0][1].parent}"
             content.append({"type": "text", "text": txt})
-            if poster and poster.stat().st_size <= MAX_IMAGE_BYTES:
+            if poster and not embed_images:
+                note = (
+                    "постер локально (НЕ открывай read: провайдер без image в tool-result)"
+                    if no_read
+                    else "постер (embed_images=off, открой read)"
+                )
+                content.append({"type": "text", "text": f"{note}: {poster}"})
+            elif poster and poster.stat().st_size <= MAX_IMAGE_BYTES:
                 content.append(_img_block(poster))
     elif kind in ("voice", "audio"):
         transcript = try_transcribe()
