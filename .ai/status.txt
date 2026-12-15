@@ -49,3 +49,5 @@ v0.3.1 (2026-12-15, анализ сессии qwen4 «проверка теле�
 - bot_commands: описания мержатся из bot_info (GetFullUser), скан чинит UTF-16 офсеты сущностей + фильтр [a-z0-9_].
 - Compact-история показывает тексты кнопок; архивная ошибка содержит имя/id пира; instructions: bot_info первым, один скрипт вместо поллинга, заметки.
 - Тесты: 51 unit + live_smoke 25/25 (заметки, wait, await, driver).
+
+- v0.3.2: фикс archived vs pinned (ignore_pinned=True в archived_peer_ids; Telethon притаскивал закреплённые в первый чанк папки 1 — сессия агента получала ложные 403 на pinned-чатах).

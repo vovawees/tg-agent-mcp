@@ -876,5 +876,51 @@ class TestBotDriver(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(r.get("timeout"), r)
 
 
+
+class TestArchivedVsPinned(unittest.IsolatedAsyncioTestCase):
+    async def test_archived_fetch_ignores_pinned(self):
+        """Регрессия: закреплённый чат попадал в archived (403 у агента).
+
+        Telethon iter_dialogs(archived=True) без ignore_pinned=True
+        притаскивает pinned диалоги главного списка в первый чанк.
+        """
+        from tg_agent.daemon import Daemon
+
+        seen_kwargs = {}
+
+        class FakeDialog:
+            def __init__(self, peer_id):
+                self.entity = type("E", (), {"id": peer_id})()
+                self._pid = peer_id
+
+        class FakeClient:
+            def iter_dialogs(self, **kw):
+                seen_kwargs.update(kw)
+
+                async def gen():
+                    for pid in (111, -1002524858343):
+                        yield FakeDialog(pid)
+
+                return gen()
+
+        import asyncio as _aio
+
+        d = object.__new__(Daemon)
+        d.client = FakeClient()
+        d._archived = None
+        d._archived_at = 0.0
+        d._archived_lock = _aio.Lock()
+        # get_peer_id на фейковой сущности: подменяем через monkeypatch utils в daemon
+        import tg_agent.daemon as dm
+
+        orig = dm.tl_utils.get_peer_id
+        dm.tl_utils.get_peer_id = lambda ent: ent.id
+        try:
+            ids = await d.archived_peer_ids()
+        finally:
+            dm.tl_utils.get_peer_id = orig
+        self.assertTrue(seen_kwargs.get("ignore_pinned"), seen_kwargs)
+        self.assertEqual(ids, {111, -1002524858343})
+
 if __name__ == "__main__":
     unittest.main()

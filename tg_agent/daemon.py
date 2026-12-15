@@ -176,7 +176,12 @@ class Daemon:
                 return self._archived
             ids: set[int] = set()
             try:
-                async for d in self.client.iter_dialogs(archived=True, limit=None):
+                # ignore_pinned=True обязателен: с дефолтом Telethon первый чанк
+                # GetDialogs (exclude_pinned=False) притаскивает закреплённые
+                # чаты главного списка и в архивную папку — pinned ≠ archived.
+                async for d in self.client.iter_dialogs(
+                    archived=True, limit=None, ignore_pinned=True
+                ):
                     try:
                         ids.add(tl_utils.get_peer_id(d.entity))
                     except Exception:
