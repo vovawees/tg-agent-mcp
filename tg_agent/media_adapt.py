@@ -27,9 +27,41 @@ from . import config
 
 PROFILES = ("text", "image", "video")
 DEFAULT_PROFILE = "image"  # auto: фото отдаём картинкой, видео — кадрами
-MAX_IMAGE_BYTES = 18 * 1024 * 1024
-MAX_IMAGE_DIM = 1568
+# Бюджеты image-блоков: провайдеры вешают на мегабайтах base64 в tool-result.
+# Цель — файл ≤700KB (кадры видео ≤350KB), жёсткий потолок 4MB при любом env.
+MAX_IMAGE_BYTES = 4 * 1024 * 1024
+DEFAULT_IMAGE_TARGET_BYTES = 700_000
+FRAME_TARGET_BYTES = 350_000
+MAX_IMAGE_DIM = 1280
 TEXT_DOC_MAX = 200_000
+
+
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name) or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def image_budget(explicit_bytes=None):
+    """(target_bytes, max_dim) с учётом env TG_IMAGE_MAX_BYTES/TG_IMAGE_MAX_DIM."""
+    target = (
+        int(explicit_bytes)
+        if explicit_bytes
+        else _env_int("TG_IMAGE_MAX_BYTES", DEFAULT_IMAGE_TARGET_BYTES)
+    )
+    target = max(50_000, min(target, MAX_IMAGE_BYTES))
+    dim = _env_int("TG_IMAGE_MAX_DIM", MAX_IMAGE_DIM)
+    return target, max(256, min(dim, 4096))
+
+
+def _log(msg):
+    import sys
+    import time as _t
+
+    print(f"[tg-media {_t.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+
+
 TEXT_KINDS = {
     ".txt",
     ".md",
@@ -201,7 +233,9 @@ def probe_media(path) -> dict:
     return out
 
 
-def ocr_image(path, timeout=120) -> str:
+def ocr_image(path, timeout=None) -> str:
+    if timeout is None:
+        timeout = _env_int("TG_OCR_TIMEOUT", 30)
     tess = shutil.which("tesseract")
     if not tess:
         raise MediaAdaptError("tesseract не установлен (OCR недоступен)")
@@ -213,38 +247,55 @@ def ocr_image(path, timeout=120) -> str:
     return (r.stdout or "").strip()
 
 
-def make_image_version(path, max_dim=MAX_IMAGE_DIM) -> Path:
-    """Любую картинку/первый кадр -> jpg <= max_dim (ffmpeg)."""
+def make_image_version(path, max_dim=None, target_bytes=None) -> Path:
+    """Любую картинку/первый кадр -> jpg в бюджете (dim + размер файла).
+
+    Лесенка качества: сначала max_dim/q3, при превышении target_bytes —
+    меньше размер и хуже качество, пока не уложимся (или не дойдём до 512px).
+    """
     src = Path(path)
-    out = _adapt_dir(src) / (src.stem + ".jpg")
-    if out.exists() and out.stat().st_size:
+    target, dim_cap = image_budget(target_bytes)
+    dim_cap = int(max_dim) if max_dim else dim_cap
+    out = _adapt_dir(src) / f"{src.stem}__{dim_cap}_{target}.jpg"
+    if out.exists() and out.stat().st_size and out.stat().st_size <= MAX_IMAGE_BYTES:
         return out
     if not shutil.which("ffmpeg"):
         raise MediaAdaptError("ffmpeg не установлен (не могу сделать image-версию)")
-    vf = f"scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease"
-    r = _run(
-        [
-            "ffmpeg",
-            "-y",
-            "-v",
-            "error",
-            "-i",
-            str(src),
-            "-vf",
-            vf,
-            "-frames:v",
-            "1",
-            "-q:v",
-            "3",
-            str(out),
-        ],
-        timeout=180,
-    )
-    if r.returncode != 0 or not out.exists():
-        raise MediaAdaptError(
-            f"ffmpeg image convert failed: {(r.stderr or '').strip()[:300]}"
+    ladder = [(dim_cap, 3), (dim_cap, 7), (1024, 10), (768, 15), (512, 20)]
+    seen = set()
+    last_err = ""
+    for dim, q in ladder:
+        if (dim, q) in seen:
+            continue
+        seen.add((dim, q))
+        dim = min(dim, dim_cap)
+        vf = f"scale='min({dim},iw)':'min({dim},ih)':force_original_aspect_ratio=decrease"
+        r = _run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(src),
+                "-vf",
+                vf,
+                "-frames:v",
+                "1",
+                "-q:v",
+                str(q),
+                str(out),
+            ],
+            timeout=60,
         )
-    return out
+        if r.returncode != 0 or not out.exists():
+            last_err = (r.stderr or "").strip()
+            continue
+        if out.stat().st_size <= target:
+            return out
+    if out.exists() and out.stat().st_size:
+        return out  # лучший из последний попыток; вызывающий отрежет по hard cap
+    raise MediaAdaptError(f"ffmpeg image convert failed: {last_err[:300]}")
 
 
 def extract_frames(path, count=5) -> list[tuple[float, Path]]:
@@ -273,7 +324,7 @@ def extract_frames(path, count=5) -> list[tuple[float, Path]]:
                 "3",
                 str(out),
             ]
-            r = _run(cmd, timeout=180)
+            r = _run(cmd, timeout=60)
             if r.returncode != 0:
                 if duration and not frames:  # seek мог не сработать у коротких файлов
                     r2 = _run(
@@ -334,9 +385,36 @@ def extract_audio_wav(path) -> Path:
 _fw_models: dict = {}
 
 
+def _whisper_model_cached(model) -> bool:
+    home = Path.home()
+    hf = (
+        home
+        / ".cache"
+        / "huggingface"
+        / "hub"
+        / f"models--Systran--faster-whisper-{model}"
+    )
+    cli = home / ".cache" / "whisper" / f"{model}.pt"
+    return hf.exists() or cli.exists()
+
+
 def transcribe(path, model="base", language=None) -> dict:
-    """Транскрипция аудио/видео. Движки: faster_whisper -> whisper CLI -> недоступно."""
+    """Транскрипция аудио/видео. Движки: faster_whisper -> whisper CLI -> недоступно.
+
+    Первое использование whisper МОЛЧА качает модель (~140MB) — это выглядит
+    как зависание. Поэтому без кэша модели и без TG_WHISPER_ALLOW_DOWNLOAD=1
+    честно отказываемся сразу, а не висим минутами.
+    """
     src = Path(path)
+    if not _whisper_model_cached(model) and os.environ.get(
+        "TG_WHISPER_ALLOW_DOWNLOAD", ""
+    ).lower() not in ("1", "true", "yes", "on"):
+        raise TranscribeUnavailable(
+            f"модель whisper '{model}' не скачана (первый запуск качает ~140MB молча — "
+            "выглядит как зависание). Скачай один раз: "
+            f"TG_WHISPER_ALLOW_DOWNLOAD=1 python3 -c \"from faster_whisper import WhisperModel; WhisperModel('{model}')\" "
+            "или поставь env TG_WHISPER_ALLOW_DOWNLOAD=1"
+        )
     wav = extract_audio_wav(src) if src.suffix.lower() != ".wav" else src
     # 1) faster_whisper (локально)
     try:
@@ -436,7 +514,16 @@ def _meta_line(kind, meta, probe) -> str:
 
 
 def adapt(
-    path, kind, meta=None, vision="image", frames=5, transcribe_audio=True, ocr=True
+    path,
+    kind,
+    meta=None,
+    vision="image",
+    frames=5,
+    transcribe_audio=True,
+    ocr=True,
+    image_max_bytes=None,
+    image_max_dim=None,
+    ocr_timeout=None,
 ):
     """Скачанный файл -> (content-блоки MCP, текстовый summary, артефакты).
 
@@ -444,6 +531,11 @@ def adapt(
     """
     src = Path(path)
     kind = kind or "document"
+    _log(f"adapt kind={kind} vision={vision} file={src.name} size={src.stat().st_size if src.exists() else '?'}")
+    img_target, img_dim = image_budget(image_max_bytes)
+    if image_max_dim:
+        img_dim = int(image_max_dim)
+    frame_target = min(img_target, FRAME_TARGET_BYTES)
     probe = probe_media(src) if kind in ("video", "audio", "voice", "gif") else {}
     content: list[dict] = []
     notes: list[str] = []
@@ -453,6 +545,7 @@ def adapt(
         if not transcribe_audio:
             return ""
         try:
+            _log("transcribe start")
             t = transcribe(src)
             return t["text"]
         except TranscribeUnavailable as e:
@@ -466,7 +559,8 @@ def adapt(
         if not ocr:
             return ""
         try:
-            return ocr_image(p)
+            _log(f"ocr start {Path(p).name}")
+            return ocr_image(p, timeout=ocr_timeout)
         except Exception as e:  # noqa: BLE001
             notes.append(str(e))
             return ""
@@ -475,7 +569,14 @@ def adapt(
 
     if kind in ("photo", "sticker"):
         if vision == "text":
-            text = try_ocr(src)
+            ocr_src = src
+            try:
+                scaled = make_image_version(src, max_dim=img_dim, target_bytes=img_target)
+                artifacts.append(str(scaled))
+                ocr_src = scaled
+            except Exception:
+                pass
+            text = try_ocr(ocr_src)
             content.append(
                 {
                     "type": "text",
@@ -483,8 +584,9 @@ def adapt(
                 }
             )
         else:
+            img = None
             try:
-                img = make_image_version(src)
+                img = make_image_version(src, max_dim=img_dim, target_bytes=img_target)
                 artifacts.append(str(img))
                 if img.stat().st_size <= MAX_IMAGE_BYTES:
                     content.append(_img_block(img))
@@ -494,7 +596,7 @@ def adapt(
                     )
             except Exception as e:  # noqa: BLE001
                 notes.append(str(e))
-            text = try_ocr(src) if ocr else ""
+            text = try_ocr(img or src) if ocr else ""
             content.append(
                 {
                     "type": "text",
@@ -505,8 +607,18 @@ def adapt(
         transcript = try_transcribe()
         frames_list = []
         try:
-            frames_list = extract_frames(src, count=frames)
-            artifacts += [str(p) for _, p in frames_list]
+            raw_frames = extract_frames(src, count=frames)
+            artifacts += [str(p) for _, p in raw_frames]
+            frames_list = []
+            for ts, fp in raw_frames:
+                try:
+                    small = make_image_version(
+                        fp, max_dim=min(img_dim, 1024), target_bytes=frame_target
+                    )
+                    frames_list.append((ts, small))
+                    artifacts.append(str(small))
+                except Exception:
+                    frames_list.append((ts, fp))
         except Exception as e:  # noqa: BLE001
             notes.append(f"frames unavailable: {e}")
         if vision == "text":

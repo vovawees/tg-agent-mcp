@@ -922,5 +922,58 @@ class TestArchivedVsPinned(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(seen_kwargs.get("ignore_pinned"), seen_kwargs)
         self.assertEqual(ids, {111, -1002524858343})
 
+
+class TestImageBudgets(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.m = mock.patch.object(media_adapt.config, "MEDIA_DIR",
+                                   Path(self.tmp.name) / "media")
+        self.m.start()
+        (Path(self.tmp.name) / "media").mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        self.m.stop()
+        self.tmp.cleanup()
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "no ffmpeg")
+    def test_big_noisy_photo_fits_budget(self):
+        import base64
+
+        src = Path(self.tmp.name) / "big.png"
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                        "-i", "nullsrc=size=3200x2400",
+                        "-vf", "noise=alls=100:allf=t+u,format=rgb24",
+                        "-frames:v", "1", str(src)], check=True)
+        content, artifacts = media_adapt.adapt(src, "photo", vision="image", ocr=False)
+        imgs = [b for b in content if b["type"] == "image"]
+        self.assertEqual(len(imgs), 1)
+        raw = base64.b64decode(imgs[0]["data"])
+        self.assertLessEqual(len(raw), 750_000, f"image block too big: {len(raw)}")
+        jpg = [a for a in artifacts if a.endswith(".jpg")][0]
+        probe = media_adapt.probe_media(jpg)
+        self.assertLessEqual(probe["width"], 1280)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "no ffmpeg")
+    def test_video_frames_fit_frame_budget(self):
+        v = Path(self.tmp.name) / "clip.mp4"
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                        "-i", "testsrc2=size=1280x720:rate=10:duration=2",
+                        "-pix_fmt", "yuv420p", str(v)], check=True)
+        content, _ = media_adapt.adapt(v, "video", vision="image",
+                                       transcribe_audio=False, ocr=False)
+        imgs = [b for b in content if b["type"] == "image"]
+        self.assertGreaterEqual(len(imgs), 3)
+        for b in imgs:
+            # 350KB файл -> ~467k base64 символов
+            self.assertLessEqual(len(b["data"]), 520_000)
+
+    def test_transcribe_refuses_silent_model_download(self):
+        wav = Path(self.tmp.name) / "a.wav"
+        wav.write_bytes(b"RIFF")
+        with mock.patch.object(media_adapt, "_whisper_model_cached", return_value=False),              mock.patch.dict(os.environ, {}, clear=True):
+            os.environ.pop("TG_WHISPER_ALLOW_DOWNLOAD", None)
+            with self.assertRaises(media_adapt.TranscribeUnavailable):
+                media_adapt.transcribe(wav, model="base")
+
 if __name__ == "__main__":
     unittest.main()

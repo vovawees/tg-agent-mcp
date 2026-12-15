@@ -429,6 +429,9 @@ def t_view_media(client, args):
     path = dl.get("path")
     if not path:
         raise ToolError(f"download failed: {dl}")
+    max_bytes = None
+    if args.get("max_image_mb"):
+        max_bytes = int(float(args["max_image_mb"]) * 1024 * 1024)
     content, artifacts = media_adapt.adapt(
         path,
         kind,
@@ -437,6 +440,7 @@ def t_view_media(client, args):
         frames=args.get("frames", 5),
         transcribe_audio=args.get("transcribe", True),
         ocr=args.get("ocr", True),
+        image_max_bytes=max_bytes,
     )
     header = (
         f"[tg_view_media peer={peer} msg={msg_id} kind={kind} "
@@ -1817,6 +1821,12 @@ for _t in TOOLS:
         )
     if _t["name"] in ("tg_send_text", "tg_send_file"):
         _extra.update(_SCHEDULE_PROPS)
+    if _t["name"] == "tg_view_media":
+        _extra["max_image_mb"] = {
+            "type": "number",
+            "description": "Бюджет файла одной картинки в MB (по умолчанию ~0.7; env TG_IMAGE_MAX_BYTES). "
+                           "Меньше — быстрее и безопаснее для провайдеров, которые вешают на больших image-блоках.",
+        }
     if _extra:
         _t["inputSchema"]["properties"].update(_extra)
 
@@ -1943,7 +1953,9 @@ def instructions_text() -> str:
         "(тексты кнопок) — нажимай tg_click_button по text именно так, index не обязателен. "
         "Последовательности действий с ботами делай ОДНИМ tg_script с top-level await и driver "
         "(send_and_wait/click_and_wait/wait_reply, паузы уже внутри), а не десятками отдельных "
-        "вызовов и shell-поллингом sleep/cat. Контекст о людях/ботах/чатах сохраняй заметками tg_note_add."
+        "вызовов и shell-поллингом sleep/cat. Контекст о людях/ботах/чатах сохраняй заметками tg_note_add. "
+        "Image-блоки отдаются в бюджете (≤0.7MB фото, ≤0.35MB кадр; TG_IMAGE_MAX_BYTES/max_image_mb); "
+        "если хост завис на картинке — повтори вызов с vision=text."
         + (
             " ВНИМАНИЕ: этот сервер в read-only/урезанном профиле "
             "(TG_AGENT_READONLY/TG_AGENT_DISABLE_TOOLS) — записывающих инструментов может не быть."
