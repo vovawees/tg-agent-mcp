@@ -25,9 +25,11 @@ and let any MCP-capable agent (OpenCode, Claude, …) work with your account.
 | 🔍 **OCR** | Tesseract для фото и кадров видео, текст из PDF — без отправки данных наружу |
 | ⚙️ **Автоматизация** | Триггеры на Python по чату/автору/регулярке, `wait_for`, запуск OpenCode из триггера |
 | 🛡 **Архив скрыт** | Архивные чаты не читаются и не триггерят, пока явно не попросишь `include_archived` |
-| 🧰 **48 MCP-инструментов** | Плюс ресурсы `tg://…` и промпты-команды `check_inbox`, `summarize_chat`, `draft_reply` |
+| 🧰 **53 MCP-инструмента** | Плюс ресурсы `tg://…` и промпты-команды `check_inbox`, `summarize_chat`, `draft_reply` |
 | 🔘 **Боты и Mini Apps** | Кнопки сообщений видны агенту (текст, kind, стиль-цвет, data/url) и нажимаются; команды ботов; Mini Apps открываются аутентифицированно (WebView URL + initData) |
 | 📬 **События** | Дайджест непрочитанных (`tg_inbox`) и long-poll новых сообщений (`tg_wait_event`) — без поллинга истории |
+| 📝 **Заметки агента** | К людям, ботам, каналам и любым целям (`tg_note_add`); видны в `tg_peer_info` |
+| 🤖 **BotDriver** | Антиспам-драйвер в скриптах: ожидание ответов/правок, клики с паузами-джиттером, FloodWait-ретраи — сценарий одним `tg_script` |
 | 🛡 **Guardrails** | `writable_peers` + лимит отправок, audit-лог действий агента, read-only профиль MCP |
 
 ## 👁 Медиа под возможности агента
@@ -138,7 +140,7 @@ Telegram (ваш аккаунт, MTProto)
 `tg_send_gif` · `tg_send_poll` · `tg_forward` · `tg_react` · `tg_edit_message` ·
 `tg_delete_messages` · `tg_pin_message` · `tg_mark_read` · `tg_typing`
 
-**События и диагностика:** `tg_inbox` · `tg_wait_event` · `tg_audit` · `tg_doctor`
+**События и диагностика:** `tg_inbox` · `tg_wait_event` · `tg_wait_for_message` · `tg_audit` · `tg_doctor` · `tg_note_add/get/list/delete`
 
 **Боты и Mini Apps:** `tg_click_button` (клик по кнопке: текст/kind/стиль-цвет/data в `tg_message_info`) · `tg_bot_commands` · `tg_bot_info` · `tg_open_webapp` (аутентифицированный URL + initData; UI не рендерится)
 

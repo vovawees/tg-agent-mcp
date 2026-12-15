@@ -193,7 +193,10 @@ def fmt_messages(msgs):
         date = (m.get("date") or "")[11:19] if m.get("date") else ""
         mark = "→" if m.get("out") or m.get("out") == 1 else "←"
         who = m.get("sender_name") or m.get("sender_id") or "?"
-        btn = f" [buttons:{len(m['buttons'])}]" if m.get("buttons") else ""
+        btn = ""
+        if m.get("buttons"):
+            texts = " | ".join(str(b.get("text") or "")[:28] for b in m["buttons"][:4])
+            btn = f" [кнопки {len(m['buttons'])}: {texts[:140]}]"
         lines.append(
             f"[{m.get('id')}] {date} {mark} {who}: {_one_line(m.get('text'))}{_media_suffix(m)}{btn}"
         )
@@ -963,6 +966,69 @@ def t_message_reactions(client, args):
     )
 
 
+def t_wait_for_message(client, args):
+    timeout = float(args.get("timeout", 30))
+    return text_result(
+        client.get(
+            "/wait_message",
+            {
+                "peer": args["peer"],
+                "pattern": args.get("pattern"),
+                "from_user": args.get("from_user"),
+                "timeout": timeout,
+            },
+            timeout=timeout + 30,
+        )
+    )
+
+
+def t_note_add(client, args):
+    return text_result(
+        client.post(
+            "/notes",
+            {
+                "target": args["target"],
+                "text": args["text"],
+                "tags": args.get("tags"),
+                "target_type": args.get("target_type"),
+            },
+        )
+    )
+
+
+def t_note_get(client, args):
+    return text_result(
+        client.get(
+            "/notes",
+            {
+                "target": args.get("target"),
+                "target_type": args.get("target_type"),
+                "q": args.get("q"),
+                "limit": args.get("limit", 50),
+            },
+        )
+    )
+
+
+def t_note_list(client, args):
+    return text_result(
+        client.get("/notes", {"q": args.get("q"), "limit": args.get("limit", 50)})
+    )
+
+
+def t_note_delete(client, args):
+    return text_result(
+        client.post(
+            "/notes/delete",
+            {
+                "id": args.get("id"),
+                "target": args.get("target"),
+                "target_type": args.get("target_type"),
+            },
+        )
+    )
+
+
 def t_vote_poll(client, args):
     return text_result(
         client.post(
@@ -1376,8 +1442,14 @@ TOOLS = [
         "name": "tg_script",
         "annotations": WRITE,
         "description": "Выполнить произвольный Python В ДЕMОНЕ (namespace: client, db, send, wait_for, "
-        "run_opencode...). МОЩНО И ОПАСНО: только доверенный код. Для обычных операций "
-        "используй специализированные tg_* инструменты.",
+        "run_opencode, driver/BotDriver, sleep_random, wait_for_message...). "
+        "Top-level await ПОДДЕРЖИВАЕТСЯ: пиши просто `await client.send_message(...)` без asyncio-обёрток. "
+        "Антиспам-паттерн для длинных бот-сценариев — ОДИН скрипт с driver: "
+        "`d = driver(peer); r = await d.send_and_wait('/cmd', pattern='...', timeout=60); "
+        "r = await d.click_and_wait(mid, text='Кнопка')` (timeout проставь на весь сценарий, напр. 1800) — "
+        "вместо десятков tg_* вызовов и shell-поллинга. Внимание: импортированные модули из /tmp кэшируются "
+        "процессом демона — после правки файла используй importlib.reload или уникальное имя модуля. "
+        "МОЩНО И ОПАСНО: только доверенный код.",
         "inputSchema": S(
             {
                 "code": {"type": "string"},
@@ -1528,8 +1600,9 @@ TOOLS = [
     {
         "name": "tg_bot_commands",
         "annotations": READ,
-        "description": "Команды бота (из автодополнения Telegram): /command + описание. "
-        "Отправляются обычным tg_send_text текстом '/команда аргументы'.",
+        "description": "Команды бота: /command + описание (подмешивается из tg_bot_info, если доступно; "
+        "сам TL-метод bot-only, поэтому fallback — скан истории). Полные описания и menu-button — "
+        "в tg_bot_info. Отправляются обычным tg_send_text текстом '/команда аргументы'.",
         "inputSchema": S(
             {
                 "peer": peer_prop("Бот: @username/id"),
@@ -1613,6 +1686,78 @@ TOOLS = [
         ),
         "handler": t_vote_poll,
     },
+    {
+        "name": "tg_wait_for_message",
+        "annotations": READ,
+        "description": "Подождать следующее сообщение в чате (new или edit), подходящее под "
+        "pattern (regex) / from_user. Один вызов вместо поллинга истории: "
+        "вернёт {found,event,msg} или {found:false} по таймауту. "
+        "Свои отправленные сообщения могут не эхоиться в ту же сессию.",
+        "inputSchema": S(
+            {
+                "peer": peer_prop(),
+                "pattern": {"type": "string", "description": "regex по тексту"},
+                "from_user": peer_prop("Только от этого отправителя"),
+                "timeout": {"type": "number", "default": 30},
+            }
+        ),
+        "handler": t_wait_for_message,
+    },
+    {
+        "name": "tg_note_add",
+        "annotations": WRITE,
+        "description": "Добавить заметку: к человеку/боту/каналу/группе (target=@username|id|алиас|me) "
+        "или к произвольной строке (напр. 'проект-x'). Заметки видны в tg_peer_info "
+        "и через tg_note_get — сохраняй контекст между сессиями.",
+        "inputSchema": S(
+            {
+                "target": {"type": "string"},
+                "text": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "target_type": {
+                    "type": "string",
+                    "description": "peer (по умолчанию, резолвится) или произвольный тип",
+                },
+            }
+        ),
+        "handler": t_note_add,
+    },
+    {
+        "name": "tg_note_get",
+        "annotations": READ,
+        "description": "Заметки по цели (target резолвится как в tg_note_add); без target — последние по фильтру q.",
+        "inputSchema": S(
+            {
+                "target": {"type": "string"},
+                "target_type": {"type": "string"},
+                "q": {"type": "string", "description": "поиск по тексту/цели"},
+                "limit": {"type": "integer", "default": 50},
+            }
+        ),
+        "handler": t_note_get,
+    },
+    {
+        "name": "tg_note_list",
+        "annotations": READ,
+        "description": "Список заметок (с необязательным поиском q по тексту и целям).",
+        "inputSchema": S(
+            {"q": {"type": "string"}, "limit": {"type": "integer", "default": 50}}
+        ),
+        "handler": t_note_list,
+    },
+    {
+        "name": "tg_note_delete",
+        "annotations": DESTRUCTIVE,
+        "description": "Удалить заметку по id или все заметки цели (target).",
+        "inputSchema": S(
+            {
+                "id": {"type": "integer"},
+                "target": {"type": "string"},
+                "target_type": {"type": "string"},
+            }
+        ),
+        "handler": t_note_delete,
+    },
 ]
 
 # Дополнительные параметры схем (v0.3): compact-формат, топики, отложенная отправка.
@@ -1674,6 +1819,47 @@ for _t in TOOLS:
         _extra.update(_SCHEDULE_PROPS)
     if _extra:
         _t["inputSchema"]["properties"].update(_extra)
+
+# Явные required: агенту видно сразу, сервер валидирует до хэндлера (без голых KeyError).
+_REQUIRED = {
+    "tg_resolve_peer": ["peer"],
+    "tg_history": ["peer"],
+    "tg_search": ["q"],
+    "tg_participants": ["peer"],
+    "tg_message_info": ["peer", "msg_id"],
+    "tg_view_media": ["peer", "msg_id"],
+    "tg_download_media": ["peer", "msg_id"],
+    "tg_transcribe": ["peer", "msg_id"],
+    "tg_send_text": ["peer", "text"],
+    "tg_send_file": ["peer", "path"],
+    "tg_send_sticker": ["peer", "sticker"],
+    "tg_send_gif": ["peer", "gif"],
+    "tg_send_poll": ["peer", "question", "options"],
+    "tg_forward": ["from_peer", "to_peer", "ids"],
+    "tg_react": ["peer", "msg_id"],
+    "tg_edit_message": ["peer", "msg_id", "text"],
+    "tg_delete_messages": ["peer", "ids"],
+    "tg_pin_message": ["peer", "msg_id"],
+    "tg_mark_read": ["peer"],
+    "tg_typing": ["peer"],
+    "tg_click_button": ["peer", "msg_id"],
+    "tg_bot_commands": ["peer"],
+    "tg_bot_info": ["peer"],
+    "tg_topics": ["peer"],
+    "tg_pinned_messages": ["peer"],
+    "tg_peer_info": ["peer"],
+    "tg_save_draft": ["peer", "text"],
+    "tg_get_draft": ["peer"],
+    "tg_export_chat": ["peer"],
+    "tg_view_profile_photo": ["peer"],
+    "tg_message_reactions": ["peer", "msg_id"],
+    "tg_vote_poll": ["peer", "msg_id", "option"],
+    "tg_wait_for_message": ["peer"],
+    "tg_note_add": ["target", "text"],
+}
+for _t in TOOLS:
+    if _t["name"] in _REQUIRED:
+        _t["inputSchema"]["required"] = _REQUIRED[_t["name"]]
 
 TOOLS_BY_NAME = {t["name"]: t for t in TOOLS}
 
@@ -1751,7 +1937,13 @@ def instructions_text() -> str:
         "Не утверждай, что видел/услышал медиа, если в ответе tg_view_media нет "
         "image-блоков, OCR или транскрипта. "
         "tg_delete_messages с revoke=true удаляет и у собеседника. "
-        "Ждать сообщения — tg_wait_event (long-poll), входящие одним вызовом — tg_inbox."
+        "Ждать сообщения — tg_wait_event (long-poll), входящие одним вызовом — tg_inbox. "
+        "Боты: сначала tg_bot_info (команды с настоящими описаниями + menu-button) и tg_bot_commands; "
+        "кнопки видны в поле buttons у tg_message_info и прямо в compact-строках tg_history "
+        "(тексты кнопок) — нажимай tg_click_button по text именно так, index не обязателен. "
+        "Последовательности действий с ботами делай ОДНИМ tg_script с top-level await и driver "
+        "(send_and_wait/click_and_wait/wait_reply, паузы уже внутри), а не десятками отдельных "
+        "вызовов и shell-поллингом sleep/cat. Контекст о людях/ботах/чатах сохраняй заметками tg_note_add."
         + (
             " ВНИМАНИЕ: этот сервер в read-only/урезанном профиле "
             "(TG_AGENT_READONLY/TG_AGENT_DISABLE_TOOLS) — записывающих инструментов может не быть."
@@ -1845,6 +2037,31 @@ def get_prompt(name, arguments):
 # --------------------------------------------------------------------------
 # JSON-RPC dispatch (инжектируемый клиент — для тестов)
 # --------------------------------------------------------------------------
+
+
+ARG_ALIASES = {
+    "peer_id": "peer",
+    "chat_id": "peer",
+    "chat": "peer",
+    "query": "q",
+    "search": "q",
+    "text_query": "q",
+    "message_id": "msg_id",
+}
+
+
+def _normalize_args(args):
+    """Принять интуитивные алиасы имён параметров (peer_id/query/message_id...)."""
+    out = dict(args or {})
+    for alias, canon in ARG_ALIASES.items():
+        if canon not in out and alias in out:
+            out[canon] = out[alias]
+    return out
+
+
+def _missing_required(tool, args):
+    required = tool["inputSchema"].get("required") or []
+    return [k for k in required if args.get(k) is None or args.get(k) == ""]
 
 
 def _env_truthy(name):
@@ -1951,8 +2168,38 @@ class Server:
                             "isError": True,
                         }
                     )
+                args = _normalize_args(args)
+                missing = _missing_required(tool, args)
+                if missing:
+                    props = list((tool["inputSchema"].get("properties") or {}).keys())
+                    return ok(
+                        {
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": f"missing required parameters: {missing}. "
+                                    f"Tool {name} expects: {props}. "
+                                    f"Aliases ok: peer_id->peer, chat_id->peer, query->q, message_id->msg_id.",
+                                }
+                            ],
+                            "isError": True,
+                        }
+                    )
                 try:
                     return ok(tool["handler"](self.client, args))
+                except KeyError as e:
+                    props = list((tool["inputSchema"].get("properties") or {}).keys())
+                    return ok(
+                        {
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": f"missing parameter {e}. Tool {name} expects: {props}.",
+                                }
+                            ],
+                            "isError": True,
+                        }
+                    )
                 except Exception as e:  # noqa: BLE001 — агенту видна ошибка инструментом
                     log(f"tool {name} failed: {e}")
                     return ok(

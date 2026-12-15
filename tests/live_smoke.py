@@ -132,6 +132,39 @@ class Smoke:
         )
         self.call("tg_save_draft", {"peer": "me", "text": ""})
 
+        # заметки: add -> get -> delete (цель me)
+        note = self.call("tg_note_add", {"target": "me", "text": f"{token} note-text"})
+        note_id = note.get("structuredContent", {}).get("id")
+        got_note = self.call("tg_note_get", {"target": "me"})
+        notes_text = json.dumps(got_note.get("structuredContent", {}), ensure_ascii=False)
+        self.check("tg_note_add/get", note_id is not None and token + " note-text" in notes_text)
+        if note_id is not None:
+            self.call("tg_note_delete", {"id": note_id})
+
+        # wait_for_message: таймаут без подходящего сообщения
+        waited2 = self.call("tg_wait_for_message",
+                            {"peer": "me", "pattern": "SMOKE_NEVER_" + token, "timeout": 2})
+        self.check("tg_wait_for_message timeout",
+                   waited2.get("structuredContent", {}).get("found") is False)
+
+        # tg_script: top-level await + driver
+        scr = self.call("tg_script", {"code": "me = await client.get_me()\nprint('U:' + str(me.username))"})
+        self.check("tg_script top-level await",
+                   "U:" in json.dumps(scr.get("structuredContent", {}), ensure_ascii=False))
+        driver_id = None
+        scr2 = self.call("tg_script", {
+            "code": "d = driver('me', pace=False)\n"
+                    "r = await d.send_and_wait('" + token + " driverping', timeout=2)\n"
+                    "print('SENTID', r['sent']['id'])",
+            "timeout": 30,
+        })
+        import re as _re
+        m = _re.search(r"SENTID (\d+)", json.dumps(scr2.get("structuredContent", {}), ensure_ascii=False))
+        if m:
+            driver_id = int(m.group(1))
+        self.check("driver send_and_wait via script", driver_id is not None,
+                   f"id={driver_id}")
+
         png = Path("/tmp/opencode/smoke_tg.png")
         png.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(
@@ -232,7 +265,7 @@ class Smoke:
             "tg_audit saw writes", "/send" in tools_seen, f"tools={tools_seen[:5]}"
         )
 
-        ids = [i for i in (msg_id, photo_id, poll_id, sched_id) if i]
+        ids = [i for i in (msg_id, photo_id, poll_id, sched_id, driver_id) if i]
         cleanup = self.call("tg_delete_messages", {"peer": "me", "ids": ids})
         self.check(
             "cleanup delete",

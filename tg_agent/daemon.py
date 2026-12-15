@@ -222,6 +222,20 @@ class Daemon:
         async def send_file(peer, path, **kw):
             return await self.client.send_file(peer, path, **kw)
 
+        from .driver import BotDriver, sleep_random
+
+        def driver(peer, **kw):
+            """BotDriver: send_and_wait / click_and_wait / wait_reply с пейсингом и FloodWait-ретраями."""
+            return BotDriver(self.client, peer, **kw)
+
+        async def wait_for_message(peer, pattern=None, timeout=30, from_user=None):
+            """Ждать следующее сообщение в чате (после текущего момента). Возвращает msg_brief или None."""
+            d = BotDriver(self.client, peer)
+            got = await d.wait_next(
+                pattern=pattern, timeout=timeout, from_user=from_user, quiet=0.5
+            )
+            return got[0] if got else None
+
         return {
             "client": self.client,
             "db": self.db,
@@ -235,6 +249,10 @@ class Daemon:
             "run_opencode": ctx.run_opencode,
             "download": ctx.download,
             "recent_stickers": self.recent_stickers,
+            "BotDriver": BotDriver,
+            "driver": driver,
+            "sleep_random": sleep_random,
+            "wait_for_message": wait_for_message,
             "print": print,
         }
 

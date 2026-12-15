@@ -154,6 +154,30 @@ class TriggerContext:
     async def download(self, msg=None, path=None):
         return await self.client.download_media(msg or self.event.message, file=path)
 
+    def driver(self, peer=None, **kw):
+        """BotDriver для чата события (или указанного пира): send_and_wait/click_and_wait с пейсингом."""
+        from .driver import BotDriver
+
+        return BotDriver(
+            self.client, peer if peer is not None else self.event.chat_id, **kw
+        )
+
+    async def wait_for_message(
+        self, peer=None, pattern=None, timeout=60, from_user=None
+    ):
+        """Ждать следующее сообщение (msg_brief) в чате события; None по таймауту."""
+        d = self.driver(peer)
+        got = await d.wait_next(
+            pattern=pattern, timeout=timeout, from_user=from_user, quiet=0.5
+        )
+        return got[0] if got else None
+
+    async def send_and_wait(self, text, pattern=None, timeout=30, quiet=2.0):
+        """Отправить в чат события и дождаться ответа бота одним вызовом."""
+        return await self.driver().send_and_wait(
+            text, pattern=pattern, timeout=timeout, quiet=quiet
+        )
+
     async def send_file(self, peer, file, **kw):
         return await self.client.send_file(peer, file, **kw)
 

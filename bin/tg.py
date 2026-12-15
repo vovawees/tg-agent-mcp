@@ -914,6 +914,84 @@ def vote(ctx, peer, msg_id, option):
     out(r, ctx.obj["json"])
 
 
+@cli.command(context_settings=CTX)
+@click.argument("peer")
+@click.option("--pattern", default=None, help="regex по тексту")
+@click.option("--from", "from_user", default=None)
+@click.option("--timeout", type=float, default=30.0)
+@click.pass_context
+def wait_for(ctx, peer, pattern, from_user, timeout):
+    """Подождать следующее сообщение в чате (один вызов вместо поллинга)."""
+    s, r = req(
+        "GET",
+        "/wait_message",
+        params={
+            "peer": peer,
+            "pattern": pattern,
+            "from_user": from_user,
+            "timeout": timeout,
+        },
+        timeout=timeout + 30,
+    )
+    out(r, ctx.obj["json"])
+
+
+@cli.group(context_settings=CTX)
+def note():
+    """Заметки агента: к пирам/ботам/каналам и произвольным целям."""
+
+
+@note.command("add")
+@click.argument("target")
+@click.argument("text", nargs=-1, required=True)
+@click.option("--tags", default=None, help="через запятую")
+@click.option("--type", "target_type", default=None)
+@click.pass_context
+def note_add(ctx, target, text, tags, target_type):
+    """Добавить заметку (target: @username | id | алиас | me | произвольная строка)."""
+    s, r = req(
+        "POST",
+        "/notes",
+        {
+            "target": target,
+            "text": " ".join(text),
+            "tags": tags,
+            "target_type": target_type,
+        },
+    )
+    out(r, ctx.obj["json"])
+
+
+@note.command("get")
+@click.argument("target", required=False, default=None)
+@click.option("-n", "--limit", default=50)
+@click.pass_context
+def note_get(ctx, target, limit):
+    """Заметки по цели (или последние без неё)."""
+    s, r = req("GET", "/notes", params={"target": target, "limit": limit})
+    out(r, ctx.obj["json"])
+
+
+@note.command("list")
+@click.option("-q", "--query", default=None)
+@click.option("-n", "--limit", default=50)
+@click.pass_context
+def note_list(ctx, query, limit):
+    """Список заметок (поиск по тексту/цели)."""
+    s, r = req("GET", "/notes", params={"q": query, "limit": limit})
+    out(r, ctx.obj["json"])
+
+
+@note.command("delete")
+@click.option("--id", "note_id", type=int, default=None)
+@click.argument("target", required=False, default=None)
+@click.pass_context
+def note_delete(ctx, note_id, target):
+    """Удалить заметку по id или все заметки цели."""
+    s, r = req("POST", "/notes/delete", {"id": note_id, "target": target})
+    out(r, ctx.obj["json"])
+
+
 @cli.group(context_settings=CTX)
 def triggers():
     """Триггеры автоматизации."""

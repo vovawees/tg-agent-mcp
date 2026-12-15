@@ -31,7 +31,7 @@ from . import doctor as doctor_mod
 
 log = logging.getLogger("tg-agent.api")
 
-API_VERSION = "0.3.0"
+API_VERSION = "0.3.1"
 
 WRITE_PATHS = {
     "/send",
@@ -50,6 +50,8 @@ WRITE_PATHS = {
     "/click_button",
     "/poll_vote",
     "/webapp_open",
+    "/notes",
+    "/notes/delete",
 }
 
 
@@ -298,6 +300,57 @@ def find_button(buttons, *, index=None, row=None, col=None, text=None):
     return None
 
 
+def event_matches(e, peer_id=None, pattern=None, from_user_id=None):
+    """Совпадает ли событие демона с фильтром wait_message (чистая функция для тестов)."""
+    if peer_id is not None and e.get("peer_id") != peer_id:
+        return False
+    if from_user_id is not None and e.get("sender_id") != from_user_id:
+        return False
+    if pattern:
+        rx = (
+            pattern
+            if hasattr(pattern, "search")
+            else re.compile(pattern, re.IGNORECASE | re.S)
+        )
+        if not rx.search(e.get("text") or ""):
+            return False
+    return True
+
+
+def utf16_slice(text, offset, length):
+    """Срез по Telegram-сущности: offset/length в UTF-16 code units, не в code points."""
+    raw = (text or "").encode("utf-16-le", errors="ignore")
+    chunk = raw[offset * 2 : (offset + length) * 2]
+    return chunk.decode("utf-16-le", errors="ignore")
+
+
+def merge_command_descriptions(scanned, info_commands):
+    """Слить описания команд из bot_info в скан истории (чистая функция для тестов).
+
+    scanned/info_commands — списки dict с ключами command/description.
+    """
+    by_cmd = {c.get("command"): c for c in (info_commands or []) if c.get("command")}
+    out = []
+    seen = set()
+    for c in scanned or []:
+        cmd = c.get("command")
+        seen.add(cmd)
+        merged = dict(c)
+        info = by_cmd.get(cmd)
+        if info and info.get("description"):
+            if (
+                not merged.get("description")
+                or merged["description"].strip("/" + cmd) == ""
+            ):
+                merged["description"] = info["description"]
+            merged["source"] = "history+bot_info"
+        out.append(merged)
+    for cmd, info in by_cmd.items():
+        if cmd not in seen:
+            out.append({**info, "seen": 0, "source": "bot_info"})
+    return out
+
+
 def msg_brief(m):
     sender_name = None
     try:
@@ -420,10 +473,16 @@ def make_app(daemon):
         except Exception:
             pid = getattr(entity, "id", None)
         if pid in await daemon.archived_peer_ids():
+            try:
+                label = tl_utils.get_display_name(entity)
+            except Exception:
+                label = None
             return _j(
                 {
                     "error": "chat is archived (hidden by user request). "
-                    "Pass include_archived=1 to override explicitly."
+                    "Pass include_archived=1 to override explicitly.",
+                    "peer_id": pid,
+                    "peer_name": label,
                 },
                 403,
             )
@@ -556,6 +615,127 @@ def make_app(daemon):
         limit = int(request.query.get("limit", 50))
         return _j(daemon.db.audit_recent(limit))
 
+    async def _resolve_note_target(raw, explicit_type=None):
+        """Цель заметки -> (target_type, target_key, label, peer_id|None).
+
+        Пиры (id/@username/алиас/me) резолвятся в peer:<id>; что не резолвится —
+        произвольная строка (target_type из запроса или "custom").
+        """
+        raw_s = str(raw).strip()
+        et = (explicit_type or "").strip().lower()
+        if et and et != "peer":
+            return et, raw_s, raw_s, None
+        try:
+            ent = await get_entity(raw_s)
+            pid = tl_utils.get_peer_id(ent)
+            label = tl_utils.get_display_name(ent)
+            uname = getattr(ent, "username", None)
+            if uname:
+                label = f"{label} (@{uname})" if label else f"@{uname}"
+            return "peer", str(pid), label, pid
+        except Exception:
+            return et or "custom", raw_s, raw_s, None
+
+    async def notes_add(request):
+        body = await request.json()
+        ttype, tkey, label, pid = await _resolve_note_target(
+            body.get("target", ""), body.get("target_type")
+        )
+        if not str(body.get("text", "")).strip():
+            return _j({"error": "text required"}, 400)
+        nid = daemon.db.note_add(
+            target_type=ttype,
+            target_key=tkey,
+            text=str(body["text"]),
+            target_label=label,
+            tags=body.get("tags"),
+            session_id=request.headers.get("X-Agent-Session"),
+        )
+        return _j(
+            {
+                "id": nid,
+                "target_type": ttype,
+                "target_key": tkey,
+                "target_label": label,
+                "peer_id": pid,
+            }
+        )
+
+    async def notes_get(request):
+        target = request.query.get("target")
+        limit = int(request.query.get("limit", 50))
+        if target:
+            ttype, tkey, label, pid = await _resolve_note_target(
+                target, request.query.get("target_type")
+            )
+            rows = daemon.db.notes_for(ttype, tkey, limit)
+            return _j(
+                {
+                    "target_type": ttype,
+                    "target_key": tkey,
+                    "target_label": label,
+                    "peer_id": pid,
+                    "notes": rows,
+                }
+            )
+        rows = daemon.db.notes_list(request.query.get("q"), limit)
+        return _j({"notes": rows, "count": len(rows)})
+
+    async def notes_delete(request):
+        body = await request.json()
+        if body.get("id") is not None:
+            n = daemon.db.note_delete(note_id=int(body["id"]))
+            return _j({"ok": True, "deleted": n})
+        if body.get("target"):
+            ttype, tkey, _label, _pid = await _resolve_note_target(
+                body["target"], body.get("target_type")
+            )
+            n = daemon.db.note_delete(target_type=ttype, target_key=tkey)
+            return _j({"ok": True, "deleted": n})
+        return _j({"error": "id or target required"}, 400)
+
+    async def wait_message(request):
+        """Дождаться сообщения (new/edit) по фильтрам — один вызов вместо поллинга."""
+        peer = await get_entity(request.query.get("peer"))
+        try:
+            peer_id = tl_utils.get_peer_id(peer)
+        except Exception:
+            peer_id = getattr(peer, "id", None)
+        from_id = None
+        if request.query.get("from_user"):
+            fent = await get_entity(request.query["from_user"])
+            try:
+                from_id = tl_utils.get_peer_id(fent)
+            except Exception:
+                from_id = getattr(fent, "id", None)
+        pattern = request.query.get("pattern") or None
+        rx = re.compile(pattern, re.IGNORECASE | re.S) if pattern else None
+        timeout = min(float(request.query.get("timeout", 30)), 120.0)
+        start_seq = daemon._event_seq
+        deadline = time.monotonic() + timeout
+        while True:
+            for e in daemon.events_since(start_seq):
+                if event_matches(e, peer_id=peer_id, pattern=rx, from_user_id=from_id):
+                    msg = None
+                    try:
+                        m = await daemon.client.get_messages(peer, ids=int(e["msg_id"]))
+                        msg = msg_brief(m) if m is not None else None
+                    except Exception:
+                        pass
+                    return _j(
+                        {
+                            "found": True,
+                            "event": e,
+                            "msg": msg,
+                            "seq": daemon._event_seq,
+                        }
+                    )
+            if time.monotonic() >= deadline:
+                return _j(
+                    {"found": False, "seq": daemon._event_seq, "waited_sec": timeout}
+                )
+            await asyncio.sleep(0.4)
+
     async def peer_info(request):
         """Расширенная карточка: brief + full (about, счётчики, фото, бот-мета)."""
         peer = await get_entity(request.query.get("peer"))
@@ -637,6 +817,12 @@ def make_app(daemon):
             out["full"] = full
             if full.get("about") and not out.get("about"):
                 out["about"] = full["about"]
+        try:
+            recent_notes = daemon.db.notes_for("peer", str(pid), limit=3)
+            if recent_notes:
+                out["notes"] = recent_notes
+        except Exception:
+            pass
         return _j(out)
 
     async def profile_photo(request):
@@ -782,8 +968,10 @@ def make_app(daemon):
                     continue
                 off = getattr(ent, "offset", 0) or 0
                 ln = getattr(ent, "length", 0) or 0
-                cmd = text[off : off + ln].lstrip("/")
+                cmd = utf16_slice(text, off, ln).lstrip("/")
                 cmd_main = cmd.split("@")[0].split()[0] if cmd else ""
+                if not re.fullmatch(r"[a-z0-9_]{1,32}", cmd_main):
+                    continue  # мусорные обрезки (эмодзи сдвигают офсеты)
                 if not cmd_main or cmd_main in seen:
                     if cmd_main in seen:
                         seen[cmd_main]["seen"] += 1
@@ -801,13 +989,34 @@ def make_app(daemon):
                     "example_msg_id": msg.id,
                 }
         cmds = list(seen.values())
+        source = "history_scan"
+        # Настоящие описания лежат в BotInfo из GetFullUser — подмешиваем их в скан.
+        try:
+            from telethon.tl.functions.users import GetFullUserRequest
+
+            res = await daemon.client(
+                GetFullUserRequest(id=tl_utils.get_input_peer(peer))
+            )
+            bi = getattr(getattr(res, "full_user", None), "bot_info", None)
+            if bi is not None:
+                info_cmds = [
+                    {
+                        "command": getattr(c, "command", ""),
+                        "description": getattr(c, "description", ""),
+                    }
+                    for c in (getattr(bi, "commands", []) or [])
+                ]
+                cmds = merge_command_descriptions(cmds, info_cmds)
+                source = "history_scan+bot_info"
+        except Exception:
+            pass
         return _j(
             {
                 "commands": cmds,
                 "count": len(cmds),
-                "source": "history_scan",
+                "source": source,
                 "note": "bots.getBotCommands доступен только бот-токену; "
-                "команды собраны из сущностей истории чата",
+                "команды собраны из сущностей истории чата, описания — из tg_bot_info, если доступны",
             }
         )
 
@@ -1780,7 +1989,21 @@ def make_app(daemon):
         ns = daemon.script_namespace()
 
         async def runner():
-            exec(compile(code, "<tg-script>", "exec"), ns)
+            try:
+                compiled = compile(code, "<tg-script>", "exec")
+            except SyntaxError as e:
+                # Поддержка top-level await: оборачиваем код в async main.
+                # Агент пишет просто `await client.send_message(...)` без asyncio-обёрток.
+                if "await" not in str(e) and "outside function" not in str(e):
+                    raise
+                import textwrap
+
+                wrapped = "async def __tg_script_main__():\n" + textwrap.indent(
+                    code.rstrip("\n") + "\n", "    "
+                )
+                exec(compile(wrapped, "<tg-script>", "exec"), ns)
+                return await ns["__tg_script_main__"]()
+            exec(compiled, ns)
             fn = ns.get("main")
             if callable(fn):
                 res = fn()
@@ -1815,6 +2038,10 @@ def make_app(daemon):
     add("GET", "/inbox", inbox)
     add("GET", "/events", events)
     add("GET", "/audit", audit)
+    add("POST", "/notes", notes_add)
+    add("GET", "/notes", notes_get)
+    add("POST", "/notes/delete", notes_delete)
+    add("GET", "/wait_message", wait_message)
     add("GET", "/peer_info", peer_info)
     add("GET", "/profile_photo", profile_photo)
     add("POST", "/click_button", click_button)

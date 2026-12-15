@@ -28,6 +28,18 @@ CREATE TABLE IF NOT EXISTS audit (
     status     INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit(ts);
+CREATE TABLE IF NOT EXISTS notes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_type TEXT NOT NULL,
+    target_key  TEXT NOT NULL,
+    target_label TEXT,
+    text        TEXT NOT NULL,
+    tags        TEXT,
+    session_id  TEXT,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_notes_target ON notes(target_type, target_key);
 """
 # Внешний FTS5 по messages.text (+peer для фильтрации join-ом на messages).
 FTS_SCHEMA = """
@@ -193,6 +205,70 @@ class MessageDB:
                 ),
             )
             self.conn.commit()
+
+    # ---------- заметки агента ----------
+    def note_add(
+        self,
+        *,
+        target_type,
+        target_key,
+        text,
+        target_label=None,
+        tags=None,
+        session_id=None,
+    ):
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            cur = self.conn.execute(
+                "INSERT INTO notes(target_type,target_key,target_label,text,tags,session_id,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    target_type,
+                    target_key,
+                    target_label,
+                    text,
+                    ",".join(tags) if isinstance(tags, (list, tuple)) else tags,
+                    session_id,
+                    now,
+                    now,
+                ),
+            )
+            self.conn.commit()
+            return cur.lastrowid
+
+    def notes_for(self, target_type, target_key, limit=50):
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM notes WHERE target_type=? AND target_key=? ORDER BY id DESC LIMIT ?",
+                (target_type, target_key, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def notes_list(self, query=None, limit=50):
+        with self._lock:
+            if query:
+                rows = self.conn.execute(
+                    "SELECT * FROM notes WHERE text LIKE ? OR target_key LIKE ? OR target_label LIKE ? "
+                    "ORDER BY id DESC LIMIT ?",
+                    (f"%{query}%", f"%{query}%", f"%{query}%", limit),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT * FROM notes ORDER BY id DESC LIMIT ?", (limit,)
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def note_delete(self, note_id=None, target_type=None, target_key=None):
+        with self._lock:
+            if note_id is not None:
+                cur = self.conn.execute("DELETE FROM notes WHERE id=?", (int(note_id),))
+            else:
+                cur = self.conn.execute(
+                    "DELETE FROM notes WHERE target_type=? AND target_key=?",
+                    (target_type, target_key),
+                )
+            self.conn.commit()
+            return cur.rowcount
 
     def audit_recent(self, limit=50):
         with self._lock:

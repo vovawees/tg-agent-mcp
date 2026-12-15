@@ -38,3 +38,14 @@ v0.3.0 (2026-12-15, второй проход):
 - tg_agent/doctor.py + media_adapt.prune_adapted/adapted_cache_bytes.
 - Плагин tg-opencode: typing-индикатор (sendChatAction 4с), альбомы debounce 1.2с одним промптом, generic отказ.
 - Живые проверки: smoke 21/21 (tests/live_smoke.py в репо), кнопки/команды/info/webapp/профиль на настоящих ботах; callback-клик доходит до бота (бот может не ответить вовремя = BotResponseTimeoutError честно наружу).
+
+v0.3.1 (2026-12-15, анализ сессии qwen4 «проверка телефонов»):
+- Урок сессии v0.2: 103 вызова, 21 ошибка (13 KeyError параметров), 36 shell sleep/cat поллингов, 34 tg_script-костыля с run_coroutine_threadsafe и файлами в /tmp.
+- MCP dispatch: алиасы аргументов (peer_id/chat_id/query/message_id -> канонические), валидация required до хэндлера (помогающая ошибка со списком ожидаемых полей, без сырого KeyError), required проставлены в схемах.
+- tg_script: top-level await (авто-обёртка в async main), namespace: driver/BotDriver, sleep_random, wait_for_message; описание инструмента с антиспам-паттерном и предупреждением про кэш модулей.
+- tg_agent/driver.py BotDriver: pace+jitter, FloodWait retry, wait_reply (pattern/from_user/quiet + правки сообщений include_edited_id), click (BotResponseTimeout толерантен), click_and_wait/send_and_wait/find_button_message.
+- MCP tg_wait_for_message + daemon /wait_message (events-буфер, new/edit).
+- Заметки: таблица notes + /notes API (резолв пира -> peer:<id>, иначе произвольная цель), tg_note_add/get/list/delete, tg peer note *, свежие заметки в tg_peer_info.
+- bot_commands: описания мержатся из bot_info (GetFullUser), скан чинит UTF-16 офсеты сущностей + фильтр [a-z0-9_].
+- Compact-история показывает тексты кнопок; архивная ошибка содержит имя/id пира; instructions: bot_info первым, один скрипт вместо поллинга, заметки.
+- Тесты: 51 unit + live_smoke 25/25 (заметки, wait, await, driver).
